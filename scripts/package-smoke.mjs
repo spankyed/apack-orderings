@@ -27,8 +27,14 @@ import * as orderings from '@apackdev/orderings'
 for (const name of ['ClockClosedError', 'auditIndependence', 'everyOrder', 'explore', 'replay', 'sample']) if (typeof orderings[name] !== 'function') throw new Error('@apackdev/orderings has no ' + name)
 const count = await orderings.everyOrder((schedule) => {
   let woke = 0
+  let reached = 0
   schedule.clock.after(10, () => { woke = schedule.clock.monotonic() })
-  return () => { if (woke !== 10 || schedule.clockControl.waiting() !== 0) throw new Error('expected woke=10 and waiting=0, got ' + woke) }
+  schedule.clock.until(25, () => { reached = schedule.clock.now() })
+  return () => {
+    if (woke !== 10 || reached !== 25 || schedule.clockControl.waiting() !== 0) {
+      throw new Error('expected woke=10, reached=25, waiting=0; got ' + woke + ',' + reached)
+    }
+  }
 })
 if (count !== 1) throw new Error('expected 1 ordering, got ' + count)
 `)
@@ -55,12 +61,15 @@ import {
   type TaskOptions,
 } from '@apackdev/orderings'
 
-// Verify structural compatibility with @apackdev/clock's 4-method Clock interface.
+// Verify structural compatibility with both @apackdev/clock (4-method Clock) and @apackdev/clock/deadline-clock (5-method Clock).
 interface ApackClockShape {
   now(): number
   monotonic(): number
   after(ms: number, run: () => void): () => void
   sleep(ms: number, options?: { readonly signal?: AbortSignal }): Promise<void>
+}
+interface ApackDeadlineClockShape extends ApackClockShape {
+  until(time: number, run: () => void): () => void
 }
 
 const lane: Lane = { label: 'test' }
@@ -68,16 +77,18 @@ const taskOpts: TaskOptions = { tracked: true }
 const scenario: Scenario = (schedule: Schedule) => {
   const clock: Clock = schedule.clock
   const control: ClockControl = schedule.clockControl
-  const compatible: ApackClockShape = clock
-  const back: Clock = compatible
+  const compatible4: ApackClockShape = clock
+  const compatible5: ApackDeadlineClockShape = clock
+  const back: Clock = compatible5
+  void compatible4
   void back
   void control.waiting()
   const res: Resource = schedule.resource('state')
   const cancelLater: () => void = schedule.later(lane, () => {
     schedule.read(res)
     schedule.write(res)
-    void compatible.monotonic()
-    void compatible.now()
+    void compatible5.monotonic()
+    void compatible5.now()
     if (false) {
       // @ts-expect-error Lane is not assignable to branded Resource
       schedule.read(lane)

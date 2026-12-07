@@ -4,7 +4,7 @@
 
 ## Current behavior
 
-In `src/index.ts` and `src/dpor.ts`, timer scheduling (`clock.after`, `clock.sleep`), cancellation (`cancel()`, `AbortSignal` abort), and timer firing (`'clock'` lane) are marked globally conflicting (`global = true`), with a single O(1) `preemptedClock` wakeup (`['clock']`) when a step cancels or preempts a previously pending timer.
+In `src/index.ts` and `src/dpor.ts`, timer scheduling (`clock.after`, `clock.until`, `clock.sleep`), cancellation (`cancel()`, `AbortSignal` abort), host clock lifecycle (`clockControl.suspend`, `resume`, `close`), and timer firing (`'clock'` lane) are marked globally conflicting (`global = true`), with structural `disabledLanes` detection (`headBefore` vs `headAfter`) emitting `UNKNOWN_ACCESS` disabling wakeups whenever a step cancels, suspends, closes, or preempts a previously ready lane.
 
 All non-timer tracked lanes (`later`, `does`, `work`, `breaks`, dynamic/shared lanes, `resource`/`read`/`write`, and pure `clock.now()`/`monotonic()` reads between timers) receive full wakeup-tree DPOR reduction.
 

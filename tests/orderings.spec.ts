@@ -395,21 +395,133 @@ describe('clock', () => {
     expect(orderings).toBe(1)
   })
 
+  it('runs until() once now() reaches its time, in due order among after() timers with FIFO ties', async () => {
+    const orderings = await everyOrder((schedule) => {
+      const clock: Clock = schedule.clock
+      const ran: string[] = []
+      clock.until(10, () => { ran.push(`until10@${clock.now()}`) })
+      clock.after(10, () => { ran.push(`after10@${clock.now()}`) })
+      clock.until(10, () => { ran.push(`again10@${clock.monotonic()}`) })
+      clock.until(5, () => { ran.push(`until5@${clock.now()}`) })
+      clock.after(30, () => {
+        // Held to the time asked for and not to a wait from here: 40 is 10 ms away, where after(40) is 40 ms away.
+        clock.until(40, () => { ran.push(`until40@${clock.now()}`) })
+        clock.after(40, () => { ran.push(`after40@${clock.now()}`) })
+      })
+      return () => {
+        expect(ran).toEqual(['until5@5', 'until10@10', 'after10@10', 'again10@10', 'until40@40', 'after40@70'])
+      }
+    })
+    expect(orderings).toBe(1)
+  })
+
+  it('runs until() for a time already reached on a later turn, without moving the clock back', async () => {
+    const orderings = await everyOrder((schedule) => {
+      const { clock } = schedule
+      const ran: string[] = []
+      clock.until(-5, () => { ran.push(`past@${clock.now()}`) })
+      clock.until(0, () => { ran.push(`start@${clock.now()}`) })
+      // Never inline, not even for a time the clock is already at or past.
+      expect(ran).toEqual([])
+      clock.after(20, () => {
+        clock.until(5, () => { ran.push(`late@${clock.now()}`) })
+        clock.until(20, () => { ran.push(`reached@${clock.monotonic()}`) })
+        ran.push('asked')
+      })
+      // Due at 20 and asked before the two above, so it runs ahead of them: one already reached is due now, not earlier.
+      clock.after(20, () => { ran.push(`tie@${clock.now()}`) })
+      return () => {
+        expect(ran).toEqual(['past@0', 'start@0', 'asked', 'tie@20', 'late@20', 'reached@20'])
+      }
+    })
+    expect(orderings).toBe(1)
+  })
+
+  it('never runs until() before its time, where a wait worked out from that time rounds to just short of it', async () => {
+    await everyOrder((schedule) => {
+      const { clock } = schedule
+      let ranAt: number | undefined
+      // 0.2 + (0.9 - 0.2) is 0.8999999999999999 in floating point.
+      clock.after(0.2, () => { clock.until(0.9, () => { ranAt = clock.now() }) })
+      return () => { expect(ranAt).toBe(0.9) }
+    })
+  })
+
+  it('supports idempotent until() cancellation', async () => {
+    const orderings = await everyOrder((schedule) => {
+      const { clock } = schedule
+      const ran: string[] = []
+      const cancel = clock.until(50, () => { ran.push('cancelled') })
+      const cancelAlreadyRun = clock.until(10, () => {
+        ran.push(`first10@${clock.now()}`)
+        // Calling off one that has already run while later timers remain must not take another timer out.
+        cancelAlreadyRun()
+      })
+      clock.until(100, () => { ran.push(`t=${clock.now()}`) })
+      clock.until(25, () => {
+        ran.push(`at25@${clock.now()}`)
+        // Calling it off twice while t=100 still waits must leave t=100 intact.
+        cancel()
+        cancel()
+      })
+      return () => {
+        expect(ran).toEqual(['first10@10', 'at25@25', 't=100'])
+      }
+    })
+    expect(orderings).toBe(1)
+  })
+
+  it('integrates until() with clockControl.close() and suspend()/resume(), preserving error precedence', async () => {
+    // 1. close() drops pending until() timers, rejects later until() with ClockClosedError, and validates finite time
+    //    before ClockClosedError (and ClockClosedError before overflow on after()).
+    await everyOrder((schedule) => {
+      let ranAfterClose = false
+      schedule.clock.after(Number.MAX_VALUE, () => {
+        schedule.clockControl.close()
+        expect(schedule.clockControl.waiting()).toBe(0)
+        expect(() => schedule.clock.until(Number.NaN, () => {})).toThrow(RangeError)
+        expect(() => schedule.clock.until(10, () => {})).toThrow(ClockClosedError)
+        expect(() => schedule.clock.after(Number.MAX_VALUE, () => {})).toThrow(ClockClosedError)
+      })
+      schedule.clock.until(Number.MAX_VALUE, () => { ranAfterClose = true })
+      return () => {
+        expect(ranAfterClose).toBe(false)
+        expect(schedule.clockControl.waiting()).toBe(0)
+      }
+    })
+
+    // 2. suspend() pauses pending until() timers on the single clock lane until resume().
+    const log: string[] = []
+    await everyOrder((schedule) => {
+      log.length = 0
+      schedule.clock.until(15, () => { log.push(`until@${schedule.clock.now()}`) })
+      schedule.clockControl.suspend()
+      schedule.does('host', ['work', () => { log.push('work') }], ['resume', () => { schedule.clockControl.resume() }])
+      return () => {
+        expect(log).toEqual(['work', 'until@15'])
+      }
+    })
+  })
+
   it('records due timestamps in the failure trace', async () => {
     const traced = await replay((schedule) => {
       schedule.clock.after(25, () => {})
+      schedule.clock.until(40, () => {})
       return () => {}
     }, [])
-    expect(traced.taken).toEqual(['the clock: 25 ms'])
+    expect(traced.taken).toEqual(['the clock: 25 ms', 'the clock: 40 ms'])
   })
 
-  it('rejects non-finite waits on clock.after() and clock.sleep()', async () => {
+  it('rejects non-finite waits on clock.after() and clock.sleep(), and non-finite times on clock.until()', async () => {
     await everyOrder((schedule) => {
       const { clock } = schedule
       for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
         expect(() => clock.after(bad, () => {})).toThrow(RangeError)
+        expect(() => clock.until(bad, () => {})).toThrow(RangeError)
       }
       expect(() => clock.after(Number.NaN, () => {})).toThrow(/given NaN/)
+      expect(() => clock.until(Number.NaN, () => {})).toThrow(/finite time in milliseconds, and was given NaN/)
+      expect(() => clock.until(Number.NEGATIVE_INFINITY, () => {})).toThrow(/given -Infinity/)
 
       const errors: unknown[] = []
       void clock.sleep(Number.NaN).catch((error) => { errors.push(error) })
