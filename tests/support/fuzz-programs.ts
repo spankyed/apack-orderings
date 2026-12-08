@@ -1,10 +1,10 @@
 // Shared differential fuzz generator for wakeup-tree DPOR vs unreduced exploration.
 // Generates nested (up to depth 3) randomized concurrent programs covering register reads/writes/multi-writes,
 // data-dependent branching (dynamic access expansion/shrinking and conditional spawns), dynamically allocated
-// resources, clock.now()/monotonic(), clockControl (waiting/suspend/resume/close), nested clock.after() + multi-slot
-// cancellation, nested clock.sleep() + multi-controller AbortSignal aborts, dynamic lanes, cancellable shared lanes,
-// work()/breaks() microtask attribution, tracked/untracked mixes, schedule.does(), and onRun/failure/replay parity.
-// Every piece of shared mutable state is reported via schedule.resource().
+// resources, clock.now()/monotonic(), clockControl (waiting/suspend/resume/close), nested clock.after()/clock.until() +
+// multi-slot cancellation, nested clock.sleep() + multi-controller AbortSignal aborts, dynamic lanes, cancellable
+// shared lanes, work()/breaks() microtask attribution, tracked/untracked mixes, schedule.does(), and
+// onRun/failure/replay parity. Every piece of shared mutable state is reported via schedule.resource().
 import { ClockClosedError, type Explored, type ExploreOptions, type RunRecord, type Scenario } from '../../src/index.ts'
 
 type Op =
@@ -21,6 +21,7 @@ type Op =
   | { readonly k: 'resume' }
   | { readonly k: 'close' }
   | { readonly k: 'after'; readonly ms: number; readonly slot: number; readonly body: readonly Op[] }
+  | { readonly k: 'until'; readonly time: number; readonly slot: number; readonly body: readonly Op[] }
   | { readonly k: 'cancel'; readonly slot: number }
   | { readonly k: 'sleep'; readonly id: number; readonly ms: number; readonly ac: number; readonly ok: readonly Op[]; readonly bad: readonly Op[] }
   | { readonly k: 'abort'; readonly ac: number }
@@ -107,7 +108,7 @@ export async function runDifferentialFuzz(
         return { k: 'does', label: `d${labels++}`, tracked: tr(), steps: [makeOps(depth + 1, 1), makeOps(depth + 1, 1)] }
       }
       if (profile === 'timers') {
-        const r = int(21)
+        const r = int(23)
         if (r < 2) return { k: 'write', r: int(regs), v: 1 + int(4) }
         if (r === 2) return { k: 'now', id: ids++ }
         if (r === 3) return { k: 'monotonic', id: ids++ }
@@ -116,13 +117,14 @@ export async function runDifferentialFuzz(
         if (r === 6) return { k: 'resume' }
         if (r === 7) return { k: 'close' }
         if (r < 11 && !leaf) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
-        if (r < 13) return { k: 'cancel', slot: int(slots) }
-        if (r < 15 && !leaf) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
-        if (r < 17) return { k: 'abort', ac: int(acs) }
-        if (r < 19 && !leaf) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: [] }
+        if (r < 13 && !leaf) return { k: 'until', time: int(4) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
+        if (r < 15) return { k: 'cancel', slot: int(slots) }
+        if (r < 17 && !leaf) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
+        if (r < 19) return { k: 'abort', ac: int(acs) }
+        if (r < 21 && !leaf) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: [] }
         return { k: 'read', id: ids++, r: int(regs) }
       }
-      const r = int(33)
+      const r = int(35)
       if (r < 3) return { k: 'read', id: ids++, r: int(regs) }
       if (r < 6) return { k: 'write', r: int(regs), v: 1 + int(4) }
       if (r === 6) return { k: 'write2', r1: int(regs), r2: int(regs), v: 1 + int(4) }
@@ -138,18 +140,19 @@ export async function runDifferentialFuzz(
       if (r === 18) return { k: 'abort', ac: int(acs) }
       if (leaf) return { k: 'write', r: int(regs), v: 1 + int(4) }
       if (r < 21) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
-      if (r < 23) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
-      if (r === 23) return { k: 'spawn', label: `sp${labels++}`, tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r < 26) return { k: 'shared', lane: int(shared), slot: int(slots), tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r === 26) return { k: 'work', tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r === 27) return { k: 'breaks', tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r < 31) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: int(2) === 0 ? makeOps(depth + 1, 1) : [] }
-      if (r === 31) return { k: 'dynRes', id: ids++, tracked: tr(), writeFirst: int(2) === 0, writeSecond: int(2) === 0 }
+      if (r < 23) return { k: 'until', time: int(4) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
+      if (r < 25) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
+      if (r === 25) return { k: 'spawn', label: `sp${labels++}`, tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r < 28) return { k: 'shared', lane: int(shared), slot: int(slots), tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r === 28) return { k: 'work', tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r === 29) return { k: 'breaks', tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r < 33) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: int(2) === 0 ? makeOps(depth + 1, 1) : [] }
+      if (r === 33) return { k: 'dynRes', id: ids++, tracked: tr(), writeFirst: int(2) === 0, writeSecond: int(2) === 0 }
       return { k: 'does', label: `d${labels++}`, tracked: tr(), steps: [makeOps(depth + 1, 1), makeOps(depth + 1, 1)] }
     }
 
     const setup = int(2) === 0
-      ? makeOps(1, 2).filter((op) => op.k === 'after' || op.k === 'sleep' || op.k === 'shared' || op.k === 'suspend')
+      ? makeOps(1, 2).filter((op) => op.k === 'after' || op.k === 'until' || op.k === 'sleep' || op.k === 'shared' || op.k === 'suspend')
       : []
     const numLanes = profile === 'branching' ? 3 : 2 + int(2)
     const lanes = Array.from({ length: numLanes }, () => ({
@@ -233,6 +236,16 @@ export async function runDifferentialFuzz(
         case 'after': {
           try {
             const cancel = schedule.clock.after(op.ms, () => runAll(op.body))
+            schedule.write(slotTok[op.slot]!)
+            slots[op.slot] = cancel
+          } catch (error) {
+            if (!(error instanceof ClockClosedError)) throw error
+          }
+          return
+        }
+        case 'until': {
+          try {
+            const cancel = schedule.clock.until(op.time, () => runAll(op.body))
             schedule.write(slotTok[op.slot]!)
             slots[op.slot] = cancel
           } catch (error) {

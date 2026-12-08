@@ -5,11 +5,12 @@ what to know before changing it.
 
 ## Layout
 
-- `src/index.ts` is the public entry: the `Schedule` (with frozen `@apackdev/clock`-compatible `Clock` and dynamic
-  `resource()`/`read()`/`write()` tracking), one run of a scenario under the choices it is given (`once`), and what
-  makes those choices: Optimal DPOR or unreduced exploration (`explore`, `everyOrder`), seeded sampling (`sample`),
-  strict replay (`replay`), and commutativity auditing (`auditIndependence`). `src/dpor.ts` implements the pure
-  Optimal DPOR wakeup-tree and race-detection logic.
+- `src/index.ts` is the public entry: the `Schedule` (with frozen `@apackdev/clock` / `deadline-clock`-compatible
+  `Clock` (`now`, `monotonic`, `after`, `until`, `sleep`), host `clockControl` (`waiting`, `suspend`, `resume`,
+  `close`), and dynamic `resource()`/`read()`/`write()` tracking), one run of a scenario under the choices it is given
+  (`once`), and what makes those choices: Optimal DPOR or unreduced exploration (`explore`, `everyOrder`), seeded
+  sampling (`sample`), strict replay (`replay`), and commutativity auditing (`auditIndependence`). `src/dpor.ts`
+  implements the pure Optimal DPOR wakeup-tree and race-detection logic.
 - `tests/orderings.spec.ts` holds core scheduler, clock, option/choice validation, listener cleanup, and lazy
   `MessageChannel` specs. `tests/dpor.spec.ts` covers Optimal DPOR, globally conflicting clock tracking, differential
   fuzzing against unreduced exploration, and `auditIndependence()`. `tests/node-exit.spec.ts` verifies that idle Node

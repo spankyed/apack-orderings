@@ -53,8 +53,8 @@ A scenario is a function of a `Schedule` that builds what it checks and returns 
 | `outside()` | Says something outside the schedule is under way, such as a message on a real socket. The run does not come to rest until what it returns is called; if never called, the run waits indefinitely. Under multi-ordering `explore()` / `everyOrder()`, avoid racing real wall-clock `outside()` callbacks against concurrent ready local lanes (use `work()`, `later()`, or `clock` for deterministic interleavings, or start `outside()` work at a deterministic idle point) |
 | `resource(label?)` | Allocates a run-scoped opaque `Resource` token for dynamic `read()`/`write()` conflict tracking under wakeup-tree DPOR |
 | `read(resource)` / `write(resource)` | Records that the current task (or its settled microtasks) read or wrote `resource`. Concurrent reads commute; read/write and write/write conflict |
-| `clock` | The scenario's consumer clock: `now()`, `monotonic()`, `after(ms, run)` and `sleep(ms, { signal? })`. It moves only when the schedule runs one of its timers, in the order they are due, so no test waits on real time. Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness (guard a shared `AbortController` with a `Resource` if a tracked task may abort it before `sleep()` is called) |
-| `clockControl` | Host-owned lifecycle controls for `schedule.clock`, separate from the consumer `Clock`: `waiting()`, `suspend()`, `resume()`, and `close()` (which clears pending timers, rejects pending `sleep()` calls with structural `ClockClosedError`, and refuses later waits) |
+| `clock` | The scenario's consumer clock: `now()`, `monotonic()`, `after(ms, run)`, `until(time, run)`, and `sleep(ms, { signal? })` — structurally compatible with `@apackdev/clock` (4-method) and `@apackdev/clock/deadline-clock` / `exact-clock` (5-method). It moves only when the schedule runs one of its timers, in the order they are due, so no test waits on real time. A schedule has no separate wall-clock source: `now()` matches `monotonic()` starting at `0`, and `clockControl.suspend()` pauses the single `'clock'` lane (use `@apackdev/clock/deadline-clock/testing` to test wall-clock jumps or sleep-spanning wall deadlines). Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness (guard a shared `AbortController` with a `Resource` if a tracked task may abort it before `sleep()` is called) |
+| `clockControl` | Host-owned lifecycle controls for `schedule.clock`, separate from the consumer `Clock`: `waiting()`, `suspend()`, `resume()`, and `close()` (which clears pending timers, rejects pending `sleep()` calls with structural `ClockClosedError`, and refuses later `after()`/`until()`/`sleep()` asks) |
 
 What is in one lane keeps its order. Between lanes the schedule chooses, and that is all it may choose.
 
@@ -76,8 +76,11 @@ What is in one lane keeps its order. Between lanes the schedule chooses, and tha
 - **A run that never comes to rest is a failure**, after 10 000 steps, and not a hang. Pending `sleep()` abort
   listeners are detached even if a run throws or hits the runaway guard.
 - **Runs do not share anything.** Two explorations under way at once do not disturb each other.
-- **Full `@apackdev/clock` parity.** `schedule.clock` exposes frozen `now()`, `monotonic()`, `after()`, and `sleep()`,
-  rejects non-finite waits and overflowing deadlines with `RangeError`, and supports `AbortSignal` on `sleep()`.
+- **Full `@apackdev/clock` profile parity.** `schedule.clock` exposes frozen `now()`, `monotonic()`, `after()`, `until()`, and
+  `sleep()` (compatible with both `@apackdev/clock` and `@apackdev/clock/deadline-clock` / `exact-clock`), rejects
+  non-finite waits, non-finite times, and overflowing deadlines with `RangeError`, rejects closed-clock asks with
+  structural `ClockClosedError`, and supports `AbortSignal` on `sleep()`. An `until` runs once `now()` says its time
+  or later, never before it and never inline, and at once, on a later turn, where it does already.
 - **No dependencies**, and it runs in Node, Chromium, Firefox, WebKit, and dedicated Web Workers from one source.
 
 ## How it is checked

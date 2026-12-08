@@ -79,6 +79,15 @@ export interface Clock {
    */
   after(ms: number, run: () => void): () => void
   /**
+   * Runs `run` once when `now()` reaches `time`, when the schedule gets to it: never before that, and at once where
+   * it has already, though never inline. Returns an idempotent cancel function. A schedule has no separate wall-clock
+   * source: `now()` matches `monotonic()` starting at `0`, and `clockControl.suspend()` pauses the single `'clock'`
+   * lane (use `@apackdev/clock/deadline-clock/testing` to test wall-clock jumps or sleep-spanning wall deadlines).
+   * Throws `RangeError` for a non-finite `time` and `ClockClosedError` once closed. Timer scheduling, cancellation,
+   * and firing are currently globally conflicting under reduction for soundness.
+   */
+  until(time: number, run: () => void): () => void
+  /**
    * Resolves `ms` from now, when the schedule gets to it. Rejects with `RangeError` for a non-finite `ms` or
    * overflowing deadline, with `options.signal.reason` if aborted, or with `ClockClosedError` once closed.
    * Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness;
@@ -243,6 +252,10 @@ const assertFiniteWait = (ms: number): void => {
   if (!Number.isFinite(ms)) throw new RangeError(`A clock expects a finite wait in milliseconds, and was given ${String(ms)}`)
 }
 
+const assertFiniteTime = (time: number): void => {
+  if (!Number.isFinite(time)) throw new RangeError(`A clock expects a finite time in milliseconds, and was given ${String(time)}`)
+}
+
 const assertUint32 = (name: string, value: number): void => {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
     throw new RangeError(`${name} expects seed to be a 32-bit unsigned integer, and was given ${String(value)}`)
@@ -361,11 +374,14 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     }
     if (failed) throw firstError
   }
-  const scheduleTimer = (ms: number, run: () => void): (() => void) => {
+  const dueAfter = (ms: number): number => {
     assertFiniteWait(ms)
     if (clockClosed) throw new ClockClosedError()
     const due = time + Math.max(0, ms)
     if (!Number.isFinite(due)) throw new RangeError(`A clock wait of ${String(ms)} ms overflows the scenario clock`)
+    return due
+  }
+  const scheduleTimer = (due: number, run: () => void): (() => void) => {
     markGlobal()
     const timer: Task & { readonly due: number } = {
       what: `the clock: ${due} ms`,
@@ -391,7 +407,13 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
   const clock: Clock = Object.freeze<Clock>({
     now: () => time,
     monotonic: () => time,
-    after: (ms, run) => scheduleTimer(ms, run),
+    after: (ms, run) => scheduleTimer(dueAfter(ms), run),
+    until: (at, run) => {
+      assertFiniteTime(at)
+      if (clockClosed) throw new ClockClosedError()
+      // The time asked for itself, and not a wait worked out from it: adding a difference back can round to before it.
+      return scheduleTimer(Math.max(time, at), run)
+    },
     sleep: (ms, options) => new Promise((resolve, reject) => {
       assertFiniteWait(ms)
       const signal = options?.signal
@@ -424,7 +446,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       try {
         signal?.addEventListener('abort', onAbort)
         if (signal?.aborted) { onAbort(); return }
-        cancel = scheduleTimer(ms, () => {
+        cancel = scheduleTimer(dueAfter(ms), () => {
           try {
             cleanup()
           } finally {

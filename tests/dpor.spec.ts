@@ -945,8 +945,8 @@ describe('Optimal DPOR core helpers and edge cases', () => {
     expect(await explore(three, { reduce: false, limit: 6 })).toEqual({ orderings: 6, complete: true })
   })
 
-  it('covers default untracked behavior across later, work, breaks, clock.after, and clock.sleep', async () => {
-    // Untracked later, work, breaks, clock.after, and clock.sleep all default to global conflict (2 orderings).
+  it('covers default untracked behavior across later, work, breaks, clock.after, clock.until, and clock.sleep', async () => {
+    // Untracked later, work, breaks, clock.after, clock.until, and clock.sleep all default to global conflict (2 orderings).
     expect((await explore((s) => { s.later({ label: 'a' }, () => {}); s.later({ label: 'b' }, () => {}); return () => {} })).orderings).toBe(2)
     expect((await explore((s) => { void s.work('w1', 1); void s.work('w2', 2); return () => {} })).orderings).toBe(2)
     expect((await explore((s) => {
@@ -955,6 +955,7 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       return () => {}
     })).orderings).toBe(2)
     expect((await explore((s) => { s.clock.after(10, () => {}); s.later({ label: 'b' }, () => {}, { tracked: true }); return () => {} })).orderings).toBe(2)
+    expect((await explore((s) => { s.clock.until(10, () => {}); s.later({ label: 'b' }, () => {}, { tracked: true }); return () => {} })).orderings).toBe(2)
     expect((await explore((s) => { void s.clock.sleep(10); s.later({ label: 'b' }, () => {}, { tracked: true }); return () => {} })).orderings).toBe(2)
 
     // Tracked work and breaks spawned inside tracked steps with identical labels commute (private lanes, shared = false).
@@ -1152,7 +1153,7 @@ describe('Optimal DPOR core helpers and edge cases', () => {
     expect(dporSnapshot).toEqual([...sleepCancelStates].sort())
   })
 
-  it('tracks clock.monotonic(), clock.after() reading clock, canceller-first timer cancellation, sleep abort cleanup, and outside() conflicts', async () => {
+  it('tracks clock.monotonic(), clock.after() reading clock, clock.until() held to its time, canceller-first timer cancellation, sleep abort cleanup, and outside() conflicts', async () => {
     // 1. clock.monotonic() races with a timer that advances time.
     const monoTimes = new Set<number>()
     const mono = await explore((schedule) => {
@@ -1225,6 +1226,43 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       return () => {}
     })
     expect(noPreemptLater).toEqual({ orderings: 2, complete: true })
+
+    // 2f. clock.until() is held to its time and not to when it was asked, so an advancing timer does not move it.
+    const untilFiredAt = new Set<number>()
+    const untilHeld = await explore((schedule) => {
+      schedule.clock.after(10, () => {})
+      schedule.later({ label: 'setter' }, () => {
+        schedule.clock.until(15, () => { untilFiredAt.add(schedule.clock.now()) })
+      }, { tracked: true })
+      return () => {}
+    })
+    expect(untilHeld).toEqual({ orderings: 2, complete: true })
+    expect([...untilFiredAt]).toEqual([15])
+
+    // 2g. Priority-queue preemption by clock.until(): asked BEFORE T_late@50 runs it preempts it (10 ms), asked after
+    // it is already reached (50 ms).
+    const untilPreempt = new Set<number>()
+    const untilPreemptRes = await explore((schedule) => {
+      schedule.later({ label: 'setter' }, () => {
+        schedule.clock.until(10, () => { untilPreempt.add(schedule.clock.now()) })
+      }, { tracked: true })
+      schedule.clock.after(50, () => {})
+      return () => {}
+    })
+    expect(untilPreemptRes).toEqual({ orderings: 2, complete: true })
+    expect([...untilPreempt].sort((a, b) => a - b)).toEqual([10, 50])
+
+    // 2h. Canceller registered BEFORE a clock.until() timer so the canceller runs FIRST at depth 0.
+    const untilCancelOutcomes = new Set<string>()
+    const untilCancelFirst = await explore((schedule) => {
+      let fired = false
+      let cancel!: () => void
+      schedule.later({ label: 'canceller' }, () => { cancel() }, { tracked: true })
+      cancel = schedule.clock.until(10, () => { fired = true })
+      return () => { untilCancelOutcomes.add(String(fired)) }
+    })
+    expect(untilCancelFirst).toEqual({ orderings: 2, complete: true })
+    expect([...untilCancelOutcomes].sort()).toEqual(['false', 'true'])
 
     // 3. Canceller registered BEFORE the timer so canceller runs FIRST at depth 0 (exercises disabling wakeup!).
     const cancelFirstOutcomes = new Set<string>()
@@ -1997,6 +2035,8 @@ describe('Optimal DPOR core helpers and edge cases', () => {
           schedule.write({ label: 'fake' })
           // @ts-expect-error clock.after no longer accepts a dead TaskOptions argument
           schedule.clock.after(10, () => {}, { tracked: true })
+          // @ts-expect-error clock.until accepts no TaskOptions argument
+          schedule.clock.until(10, () => {}, { tracked: true })
           // @ts-expect-error clock.sleep no longer accepts a dead tracked option
           void schedule.clock.sleep(10, { tracked: true })
         }
