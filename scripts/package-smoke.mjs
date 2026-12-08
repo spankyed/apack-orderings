@@ -24,17 +24,18 @@ try {
   run(['install', '--no-audit', '--no-fund', '--no-package-lock', tarball], consumer)
   fs.writeFileSync(path.join(consumer, 'entries.mjs'), `
 import * as orderings from '@apackdev/orderings'
-for (const name of ['auditIndependence', 'everyOrder', 'explore', 'replay', 'sample']) if (typeof orderings[name] !== 'function') throw new Error('@apackdev/orderings has no ' + name)
+for (const name of ['ClockClosedError', 'auditIndependence', 'everyOrder', 'explore', 'replay', 'sample']) if (typeof orderings[name] !== 'function') throw new Error('@apackdev/orderings has no ' + name)
 const count = await orderings.everyOrder((schedule) => {
   let woke = 0
   schedule.clock.after(10, () => { woke = schedule.clock.monotonic() })
-  return () => { if (woke !== 10) throw new Error('expected woke=10, got ' + woke) }
+  return () => { if (woke !== 10 || schedule.clockControl.waiting() !== 0) throw new Error('expected woke=10 and waiting=0, got ' + woke) }
 })
 if (count !== 1) throw new Error('expected 1 ordering, got ' + count)
 `)
   execFileSync(process.execPath, ['entries.mjs'], { cwd: consumer, stdio: 'inherit' })
   fs.writeFileSync(path.join(consumer, 'consumer.ts'), `
 import {
+  ClockClosedError,
   auditIndependence,
   everyOrder,
   explore,
@@ -43,10 +44,12 @@ import {
   type AuditOptions,
   type AuditResult,
   type Clock,
+  type ClockControl,
   type Explored,
   type ExploreOptions,
   type Lane,
   type Resource,
+  type RunRecord,
   type Scenario,
   type Schedule,
   type TaskOptions,
@@ -64,11 +67,13 @@ const lane: Lane = { label: 'test' }
 const taskOpts: TaskOptions = { tracked: true }
 const scenario: Scenario = (schedule: Schedule) => {
   const clock: Clock = schedule.clock
+  const control: ClockControl = schedule.clockControl
   const compatible: ApackClockShape = clock
   const back: Clock = compatible
   void back
+  void control.waiting()
   const res: Resource = schedule.resource('state')
-  schedule.later(lane, () => {
+  const cancelLater: () => void = schedule.later(lane, () => {
     schedule.read(res)
     schedule.write(res)
     void compatible.monotonic()
@@ -78,14 +83,18 @@ const scenario: Scenario = (schedule: Schedule) => {
       schedule.read(lane)
     }
   }, taskOpts)
+  void cancelLater
   schedule.does({ label: 'user', tracked: true }, ['click', () => { schedule.write(res) }])
   return () => {}
 }
-const exploreOpts: ExploreOptions = { limit: 10, reduce: true }
+const onRun = (run: RunRecord): void => { void run.ordering; void run.choices; void run.taken; void run.error }
+const exploreOpts: ExploreOptions = { limit: 10, reduce: true, onRun }
 const auditOpts: AuditOptions = { seed: 1, runs: 5, swaps: 10 }
+const closedErr: Error = new ClockClosedError()
+void closedErr
 const p1: Promise<number> = everyOrder(scenario, exploreOpts)
 const p2: Promise<Explored> = explore(scenario, exploreOpts)
-const p3: Promise<Explored> = sample(scenario, { seed: 1, runs: 5 })
+const p3: Promise<Explored> = sample(scenario, { seed: 1, runs: 5, onRun })
 const p4: Promise<{ taken: readonly string[]; error?: unknown }> = replay(scenario, [0])
 const p5: Promise<AuditResult> = auditIndependence(scenario, auditOpts)
 const checkViolation = (r: AuditResult): readonly number[] | undefined => r.violation?.choices

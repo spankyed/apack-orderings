@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { auditIndependence, everyOrder, explore, replay, sample, type Resource, type Scenario } from '../src/index.ts'
-import { conflicts, findWakeups, insertWut, makeAccess, makeWutNode, type StepRef, type TraceStep } from '../src/dpor.ts'
+import { conflicts, findWakeups, insertWut, makeAccess, makeWutNode, UNKNOWN_ACCESS, type StepRef, type TraceStep } from '../src/dpor.ts'
 import { runDifferentialFuzz } from './support/fuzz-programs.ts'
 
 describe('Optimal DPOR and resource tracking', () => {
@@ -837,7 +837,7 @@ describe('Optimal DPOR core helpers and edge cases', () => {
     expect(w034Lanes).not.toContain('L31')
     expect(w034Lanes).not.toContain('L33')
 
-    // Disabling wakeup for timer cancellation/preemption uses GLOBAL_ACCESS on a single `['clock']` step.
+    // Disabling wakeup for timer cancellation/preemption uses UNKNOWN_ACCESS on a single `['clock']` step.
     const cancelTrace: TraceStep[] = [
       { laneId: 'c', what: 'cancel', pushedBy: -1, disabledLanes: ['clock'], access: w('t'), readyLaneIds: ['c', 'clock', 'o'] },
       { laneId: 'o', what: 'ind', pushedBy: -1, disabledLanes: [], access: w('r'), readyLaneIds: ['o', 'clock'] },
@@ -846,6 +846,7 @@ describe('Optimal DPOR core helpers and edge cases', () => {
     expect(cancelWakeups).toHaveLength(1)
     expect(cancelWakeups[0]!.depth).toBe(0)
     expect(cancelWakeups[0]!.seq.map((s) => s.laneId)).toEqual(['clock'])
+    expect(cancelWakeups[0]!.seq[0]!.access).toBe(UNKNOWN_ACCESS)
     const cancelWut = seededRoot('c', w('t'))
     insertWut(cancelWut, new Map(), cancelWakeups[0]!.seq)
     insertWut(cancelWut, new Map(), [
@@ -853,6 +854,70 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       { laneId: 'clock', access: w('t') },
     ])
     expect(cancelWut.children.map((ch) => ch.laneId)).toEqual(['c', 'clock', 'o'])
+
+    // UNKNOWN_ACCESS asymmetric conflict polarity in hasCoveringLeaf():
+    // (a) Left sibling UNKNOWN_ACCESS is NOT woken by non-global child V -> W, so Z is preserved.
+    const wNodeA = makeWutNode()
+    const vNodeA = { children: [{ laneId: 'W', access: w('r2'), node: wNodeA }] }
+    const rootA = {
+      children: [
+        { laneId: 'Y', access: w('r2'), node: makeWutNode() },
+        { laneId: 'L', access: UNKNOWN_ACCESS, node: makeWutNode() },
+        { laneId: 'V', access: w('r5'), node: vNodeA },
+      ],
+    }
+    insertWut(rootA, new Map(), [
+      { laneId: 'V', access: w('r5') },
+      { laneId: 'W', access: w('r2') },
+      { laneId: 'Z', access: w('r1') },
+    ])
+    expect(wNodeA.children.map((ch) => ch.laneId)).toEqual(['Z'])
+
+    // (b) Left sibling UNKNOWN_ACCESS IS woken by a known-global child G, so leaf [G] covers [G, Z].
+    const gNodeB = makeWutNode()
+    const rootB = {
+      children: [
+        { laneId: 'L', access: UNKNOWN_ACCESS, node: makeWutNode() },
+        { laneId: 'G', access: makeAccess(false), node: gNodeB },
+      ],
+    }
+    insertWut(rootB, new Map(), [
+      { laneId: 'G', access: makeAccess(false) },
+      { laneId: 'Z', access: w('r1') },
+    ])
+    expect(gNodeB.children).toEqual([])
+
+    // (c) Left sibling UNKNOWN_ACCESS is NOT woken by another UNKNOWN_ACCESS child, so Z is preserved.
+    const l2NodeC = makeWutNode()
+    const rootC = {
+      children: [
+        { laneId: 'L1', access: UNKNOWN_ACCESS, node: makeWutNode() },
+        { laneId: 'L2', access: UNKNOWN_ACCESS, node: l2NodeC },
+      ],
+    }
+    insertWut(rootC, new Map(), [
+      { laneId: 'L2', access: w('r2') },
+      { laneId: 'Z', access: w('r1') },
+    ])
+    expect(l2NodeC.children.map((ch) => ch.laneId)).toEqual(['Z'])
+
+    // (d) Non-global sleeper S is NOT assumed woken by an UNKNOWN_ACCESS child L, so Z is preserved.
+    const lNodeD = makeWutNode()
+    const rootD = { children: [{ laneId: 'L', access: UNKNOWN_ACCESS, node: lNodeD }] }
+    insertWut(rootD, new Map([['S', w('r1')]]), [
+      { laneId: 'L', access: w('r1') },
+      { laneId: 'Z', access: w('r1') },
+    ])
+    expect(lNodeD.children.map((ch) => ch.laneId)).toEqual(['Z'])
+
+    // (e) Known-global sleeper G IS woken by an UNKNOWN_ACCESS child L, so leaf [L] covers [L, Z].
+    const lNodeE = makeWutNode()
+    const rootE = { children: [{ laneId: 'L', access: UNKNOWN_ACCESS, node: lNodeE }] }
+    insertWut(rootE, new Map([['G', makeAccess(false)]]), [
+      { laneId: 'L', access: w('r1') },
+      { laneId: 'Z', access: w('r1') },
+    ])
+    expect(lNodeE.children).toEqual([])
   })
 
   it('covers exploreUnreduced failure, exact limit boundary, and limit cutoff', async () => {
@@ -2108,5 +2173,54 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       return () => {}
     })
     expect(cancelSuspended.complete).toBe(true)
+
+    // 7. Same-step resume() + cancel() (both sync and microtask) when suspended at step entry never emits an unenabled 'clock' wakeup.
+    for (const asyncCancel of [false, true]) {
+      const resumeCancel = await explore((schedule) => {
+        const r = schedule.resource('r')
+        const cancel = schedule.clock.after(10, () => {})
+        schedule.clockControl.suspend()
+        schedule.later({ label: 'A' }, () => {
+          const act = (): void => { schedule.clockControl.resume(); cancel() }
+          if (asyncCancel) void Promise.resolve().then(act)
+          else act()
+        }, { tracked: true })
+        schedule.later({ label: 'B' }, () => { schedule.write(r) }, { tracked: true })
+        return () => {}
+      })
+      expect(resumeCancel).toEqual({ orderings: 2, complete: true })
+    }
+
+    // 8. Same-step suspend() + resume() when clock was ready at step entry (and A runs first in Ordering 1) preserves
+    //    timer enabling causality and explores timer-first orders.
+    const bounceOutcomes = new Set<string>()
+    const bounceRes = await explore((schedule) => {
+      const r = schedule.resource('r')
+      const log: string[] = []
+      schedule.later({ label: 'A' }, () => {
+        schedule.clockControl.suspend()
+        schedule.clockControl.resume()
+        log.push('A')
+      }, { tracked: true })
+      schedule.later({ label: 'B' }, () => { schedule.write(r); log.push('B') }, { tracked: true })
+      schedule.clock.after(10, () => { log.push('T') })
+      return () => { bounceOutcomes.add(log.join(',')) }
+    })
+    expect(bounceRes).toEqual({ orderings: 6, complete: true })
+    expect(bounceOutcomes.has('T,A,B')).toBe(true)
+    expect(bounceOutcomes.has('T,B,A')).toBe(true)
+
+    // 9. Self-lane later() cancellation does not emit a spurious self-wakeup.
+    const selfCancelRes = await explore((schedule) => {
+      const L = { label: 'L' }
+      const r = schedule.resource('r')
+      let cancelSecond!: () => void
+      let secondRan = false
+      schedule.later(L, () => { cancelSecond() }, { tracked: true })
+      cancelSecond = schedule.later(L, () => { schedule.write(r); secondRan = true }, { tracked: true })
+      schedule.later({ label: 'W' }, () => { schedule.write(r) }, { tracked: true })
+      return () => { expect(secondRan).toBe(false) }
+    })
+    expect(selfCancelRes).toEqual({ orderings: 2, complete: true })
   })
 })

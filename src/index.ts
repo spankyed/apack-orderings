@@ -103,6 +103,8 @@ export interface Schedule {
   /**
    * Runs something after whatever is ahead of it in its lane, returning an idempotent cancel function that removes
    * the queued task if it has not yet run. What a system or a link is given as `later`.
+   * Ignoring the cancel handle preserves fine-grained `push:<lane>` conflict tracking; calling `cancel()` marks
+   * the cancelling step globally conflicting under reduction for soundness.
    * Dynamically created lanes (first pushed inside a step rather than setup) fall back to label-based push conflict
    * tracking, so distinct dynamic lanes should use distinct labels for best reduction.
    */
@@ -291,7 +293,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     readonly access: StepAccess
     readonly nextSpawn: () => number
     readonly nextResource: () => number
-    readonly disabledLanes: Set<string>
+    readonly headBefore: ReadonlyMap<string, Task>
   } | undefined
 
   const recordReadId = (id: string): void => { activeStep?.access.reads.add(id) }
@@ -331,10 +333,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     return () => {
       markGlobal()
       const index = queue.indexOf(task)
-      if (index >= 0) {
-        if (activeStep && creator !== activeStep.index) activeStep.disabledLanes.add(id)
-        queue.splice(index, 1)
-      }
+      if (index >= 0) queue.splice(index, 1)
     }
   }
 
@@ -347,23 +346,16 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
   const timers: Array<Task & { readonly due: number }> = []
   const sleepCleanups = new Set<() => void>()
   const sleepClosers = new Set<() => void>()
-  const markClockDisabled = (): void => {
-    const step = activeStep
-    if (step && !clockSuspended && timers.some((existing) => existing.pushedBy !== step.index)) {
-      step.disabledLanes.add('clock')
-    }
-  }
   const scheduleTimer = (ms: number, run: () => void): (() => void) => {
     assertFiniteWait(ms)
     if (clockClosed) throw new ClockClosedError()
     const due = time + Math.max(0, ms)
     if (!Number.isFinite(due)) throw new RangeError(`A clock wait of ${String(ms)} ms overflows the scenario clock`)
     markGlobal()
-    const creator = pushedByNow()
     const timer: Task & { readonly due: number } = {
       what: `the clock: ${due} ms`,
       tracked: false,
-      pushedBy: creator,
+      pushedBy: pushedByNow(),
       due,
       run: () => {
         time = due
@@ -372,19 +364,13 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     }
     let at = timers.length
     while (at > 0 && timers[at - 1]!.due > due) at--
-    markClockDisabled()
     timers.splice(at, 0, timer)
-    if (!clockSuspended) {
-      lanes.set('clock', timers)
-      wake()
-    }
+    lanes.set('clock', timers)
+    wake()
     return () => {
       markGlobal()
       const index = timers.indexOf(timer)
-      if (index >= 0) {
-        if (activeStep && !clockSuspended && creator !== activeStep.index) activeStep.disabledLanes.add('clock')
-        timers.splice(index, 1)
-      }
+      if (index >= 0) timers.splice(index, 1)
     }
   }
   const clock: Clock = Object.freeze<Clock>({
@@ -395,8 +381,10 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       assertFiniteWait(ms)
       const signal = options?.signal
       if (signal?.aborted) { reject(signal.reason); return }
-      let cancel!: () => void
+      let settled = false
+      let cancel: (() => void) | undefined
       const cleanup = (): void => {
+        settled = true
         sleepCleanups.delete(cleanup)
         sleepClosers.delete(onClose)
         signal?.removeEventListener('abort', onAbort)
@@ -404,20 +392,28 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       const onAbort = (): void => {
         if (!signal!.aborted) return
         cleanup()
-        cancel()
+        cancel?.()
         reject(signal!.reason)
       }
       const onClose = (): void => {
         cleanup()
         reject(new ClockClosedError())
       }
-      cancel = scheduleTimer(ms, () => {
-        cleanup()
-        resolve()
-      })
       sleepCleanups.add(cleanup)
       sleepClosers.add(onClose)
-      signal?.addEventListener('abort', onAbort)
+      try {
+        signal?.addEventListener('abort', onAbort)
+        if (settled) return
+        if (signal?.aborted) { onAbort(); return }
+        cancel = scheduleTimer(ms, () => {
+          cleanup()
+          if (signal?.aborted) { reject(signal.reason); return }
+          resolve()
+        })
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
     }),
   })
   const clockControl: ClockControl = Object.freeze<ClockControl>({
@@ -425,23 +421,21 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     suspend: () => {
       if (clockClosed || clockSuspended) return
       markGlobal()
-      markClockDisabled()
       clockSuspended = true
-      lanes.delete('clock')
     },
     resume: () => {
       if (!clockSuspended) return
       markGlobal()
       clockSuspended = false
-      const enabledBy = pushedByNow()
-      for (const timer of timers) timer.pushedBy = enabledBy
-      lanes.set('clock', timers)
+      if (!activeStep?.headBefore.has('clock')) {
+        const enabledBy = pushedByNow()
+        for (const timer of timers) timer.pushedBy = enabledBy
+      }
       wake()
     },
     close: () => {
       if (clockClosed) return
       markGlobal()
-      markClockDisabled()
       clockClosed = true
       clockSuspended = false
       timers.length = 0
@@ -490,7 +484,9 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     await settled()
     for (;;) {
       const ready: ReadyLane[] = []
-      for (const [laneId, queue] of lanes) if (queue.length) ready.push({ laneId, queue })
+      for (const [laneId, queue] of lanes) {
+        if (queue.length && !(clockSuspended && laneId === 'clock')) ready.push({ laneId, queue })
+      }
       if (!ready.length && away) {
         await new Promise<void>((resolve) => { landed = resolve })
         await settled()
@@ -518,6 +514,11 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       const access = makeAccess(task.tracked)
       if (task.tracked) made.anyTracked = true
       const readyLaneIds = ready.map((entry) => entry.laneId)
+      const headBefore = new Map<string, Task>()
+      for (const entry of ready) {
+        // Stryker disable next-line ConditionalExpression: self-lane wakeups are always subsumed by `wut.children[0]` in `insertWut`, so skipping `picked.laneId` only avoids spurious self-entries.
+        if (entry.laneId !== picked.laneId) headBefore.set(entry.laneId, entry.queue[0]!)
+      }
       activeStep = {
         index: stepDepth,
         laneId: picked.laneId,
@@ -525,7 +526,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
         access,
         nextSpawn: makeCounter(),
         nextResource: makeCounter(),
-        disabledLanes: new Set(),
+        headBefore,
       }
       made.taken.push(task.what)
       try {
@@ -534,11 +535,16 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       } finally {
         const finished = activeStep
         activeStep = undefined
+        const disabledLanes: string[] = []
+        for (const [laneId, wasHead] of finished.headBefore) {
+          const nowHead = clockSuspended && laneId === 'clock' ? undefined : lanes.get(laneId)![0]
+          if (nowHead !== wasHead) disabledLanes.push(laneId)
+        }
         made.steps.push({
           laneId: finished.laneId,
           what: task.what,
           pushedBy: task.pushedBy,
-          disabledLanes: [...finished.disabledLanes],
+          disabledLanes,
           access: finished.access,
           readyLaneIds,
         })
@@ -565,12 +571,12 @@ export interface Explored {
 }
 
 const emitRun = (onRun: ((run: RunRecord) => void) | undefined, ordering: number, made: Run): void => {
-  onRun?.({
+  onRun?.(Object.freeze({
     ordering,
-    choices: made.choices,
-    taken: made.taken,
+    choices: Object.freeze([...made.choices]),
+    taken: Object.freeze([...made.taken]),
     ...('error' in made ? { error: made.error } : {}),
-  })
+  }))
 }
 
 /** Unreduced exhaustive prefix search (used when `reduce: false` or when no task opted into `{ tracked: true }`). */

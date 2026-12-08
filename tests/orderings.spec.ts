@@ -578,6 +578,29 @@ describe('MessageChannel handle lifecycle', () => {
     expect(sf.orderings).toBe(1)
     expect(sampledFail).toHaveLength(1)
     expect((sampledFail[0]!.error as Error).message).toBe('sample-boom')
+
+    // 4. RunRecord and its arrays are frozen detached copies so observer mutations cannot corrupt search state.
+    const frozenSeen: RunRecord[] = []
+    const frozenRes = await explore(scenario, {
+      reduce: false,
+      onRun: (run) => {
+        expect(Object.isFrozen(run)).toBe(true)
+        expect(Object.isFrozen(run.choices)).toBe(true)
+        expect(Object.isFrozen(run.taken)).toBe(true)
+        expect(() => { (run.choices as number[]).length = 0 }).toThrow(TypeError)
+        expect(() => { (run.taken as string[]).push('x') }).toThrow(TypeError)
+        frozenSeen.push(run)
+      },
+    })
+    expect(frozenRes).toEqual({ orderings: 2, complete: true })
+    expect(frozenSeen).toHaveLength(2)
+
+    // 5. An error thrown by onRun propagates cleanly and leaves subsequent explorations healthy.
+    await expect(explore(scenario, {
+      reduce: false,
+      onRun: () => { throw new Error('observer-boom') },
+    })).rejects.toThrow('observer-boom')
+    expect(await explore(scenario, { reduce: false })).toEqual({ orderings: 2, complete: true })
   })
 
   it('supports host clockControl (waiting, suspend, resume, close) and ignores synthetic non-aborted abort events on sleep()', async () => {
@@ -697,6 +720,105 @@ describe('MessageChannel handle lifecycle', () => {
       void schedule.clock.sleep(10, { signal: ac.signal }).then(() => { resolved = true })
       schedule.does('synth', ['dispatch', () => { ac.signal.dispatchEvent(new Event('abort')) }])
       return () => { expect(resolved).toBe(true) }
+    })
+
+    // 5. sleep() registration/settlement hygiene: pre-aborted signal never registers a listener, throwing addEventListener,
+    //    synchronous abort during addEventListener (single cleanup), silent abort during/after registration, and listener
+    //    cleanup when scheduleTimer throws ClockClosedError.
+    await everyOrder((schedule) => {
+      let preAbortedErr: unknown
+      let preAbortedRegistered = false
+      const preReason = new Error('pre-aborted')
+      const preAbortedSignal = {
+        aborted: true,
+        reason: preReason,
+        addEventListener() { preAbortedRegistered = true },
+        removeEventListener() {},
+      } as unknown as AbortSignal
+      void schedule.clock.sleep(10, { signal: preAbortedSignal }).catch((e) => { preAbortedErr = e })
+
+      let throwErr: unknown
+      let removedOnThrow = false
+      const throwingSignal = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() { throw new Error('listener-boom') },
+        removeEventListener() { removedOnThrow = true },
+      } as unknown as AbortSignal
+      void schedule.clock.sleep(10, { signal: throwingSignal }).catch((e) => { throwErr = e })
+
+      let syncDispatchErr: unknown
+      const syncReason = new Error('sync-dispatch')
+      let syncDispatchRemoves = 0
+      const syncDispatchSignal = {
+        aborted: false,
+        reason: undefined as unknown,
+        addEventListener(_type: string, fn: () => void) {
+          syncDispatchSignal.aborted = true
+          syncDispatchSignal.reason = syncReason
+          fn()
+        },
+        removeEventListener() { syncDispatchRemoves++ },
+      }
+      void schedule.clock.sleep(10, { signal: syncDispatchSignal as unknown as AbortSignal }).catch((e) => { syncDispatchErr = e })
+
+      let syncSilentErr: unknown
+      const silentReason = new Error('sync-silent')
+      const syncSilentSignal = {
+        aborted: false,
+        reason: undefined as unknown,
+        addEventListener() {
+          syncSilentSignal.aborted = true
+          syncSilentSignal.reason = silentReason
+        },
+        removeEventListener() {},
+      }
+      void schedule.clock.sleep(10, { signal: syncSilentSignal as unknown as AbortSignal }).catch((e) => { syncSilentErr = e })
+
+      expect(schedule.clockControl.waiting()).toBe(0)
+      return () => {
+        expect(schedule.clock.now()).toBe(0)
+        expect(preAbortedErr).toBe(preReason)
+        expect(preAbortedRegistered).toBe(false)
+        expect((throwErr as Error).message).toBe('listener-boom')
+        expect(removedOnThrow).toBe(true)
+        expect(syncDispatchErr).toBe(syncReason)
+        expect(syncDispatchRemoves).toBe(1)
+        expect(syncSilentErr).toBe(silentReason)
+      }
+    })
+
+    await everyOrder((schedule) => {
+      let lateSilentErr: unknown
+      const lateReason = new Error('late-silent')
+      const lateSignal = {
+        aborted: false,
+        reason: undefined as unknown,
+        addEventListener() {},
+        removeEventListener() {},
+      }
+      void schedule.clock.sleep(10, { signal: lateSignal as unknown as AbortSignal }).catch((e) => { lateSilentErr = e })
+      // Silently mark aborted before the timer fires without dispatching an event.
+      lateSignal.aborted = true
+      lateSignal.reason = lateReason
+      return () => { expect(lateSilentErr).toBe(lateReason) }
+    })
+
+    await everyOrder((schedule) => {
+      let closedErr: unknown
+      let removedOnClosed = false
+      const closedSignal = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {},
+        removeEventListener() { removedOnClosed = true },
+      } as unknown as AbortSignal
+      schedule.clockControl.close()
+      void schedule.clock.sleep(10, { signal: closedSignal }).catch((e) => { closedErr = e })
+      return () => {
+        expect(closedErr).toBeInstanceOf(ClockClosedError)
+        expect(removedOnClosed).toBe(true)
+      }
     })
   })
 

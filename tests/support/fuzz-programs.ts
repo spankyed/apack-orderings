@@ -1,11 +1,11 @@
 // Shared differential fuzz generator for wakeup-tree DPOR vs unreduced exploration.
 // Generates nested (up to depth 3) randomized concurrent programs covering register reads/writes/multi-writes,
 // data-dependent branching (dynamic access expansion/shrinking and conditional spawns), dynamically allocated
-// resources, clock.now()/monotonic(), nested clock.after() + multi-slot cancellation, nested clock.sleep() +
-// multi-controller AbortSignal aborts, dynamic lanes, shared lanes, work()/breaks() microtask attribution,
-// tracked/untracked mixes, schedule.does(), and failure/replay parity. Every piece of shared mutable state is
-// reported via schedule.resource().
-import type { Explored, ExploreOptions, Scenario } from '../../src/index.ts'
+// resources, clock.now()/monotonic(), clockControl (waiting/suspend/resume/close), nested clock.after() + multi-slot
+// cancellation, nested clock.sleep() + multi-controller AbortSignal aborts, dynamic lanes, cancellable shared lanes,
+// work()/breaks() microtask attribution, tracked/untracked mixes, schedule.does(), and onRun/failure/replay parity.
+// Every piece of shared mutable state is reported via schedule.resource().
+import { ClockClosedError, type Explored, type ExploreOptions, type RunRecord, type Scenario } from '../../src/index.ts'
 
 type Op =
   | { readonly k: 'read'; readonly id: number; readonly r: number }
@@ -16,12 +16,17 @@ type Op =
   | { readonly k: 'dynRes'; readonly id: number; readonly tracked: boolean; readonly writeFirst: boolean; readonly writeSecond: boolean }
   | { readonly k: 'now'; readonly id: number }
   | { readonly k: 'monotonic'; readonly id: number }
+  | { readonly k: 'waiting'; readonly id: number }
+  | { readonly k: 'suspend' }
+  | { readonly k: 'resume' }
+  | { readonly k: 'close' }
   | { readonly k: 'after'; readonly ms: number; readonly slot: number; readonly body: readonly Op[] }
   | { readonly k: 'cancel'; readonly slot: number }
   | { readonly k: 'sleep'; readonly id: number; readonly ms: number; readonly ac: number; readonly ok: readonly Op[]; readonly bad: readonly Op[] }
   | { readonly k: 'abort'; readonly ac: number }
   | { readonly k: 'spawn'; readonly label: string; readonly tracked: boolean; readonly body: readonly Op[] }
-  | { readonly k: 'shared'; readonly lane: number; readonly tracked: boolean; readonly body: readonly Op[] }
+  | { readonly k: 'shared'; readonly lane: number; readonly slot: number; readonly tracked: boolean; readonly body: readonly Op[] }
+  | { readonly k: 'cancelLater'; readonly slot: number }
   | { readonly k: 'work'; readonly tracked: boolean; readonly body: readonly Op[] }
   | { readonly k: 'breaks'; readonly tracked: boolean; readonly body: readonly Op[] }
   | { readonly k: 'does'; readonly label: string; readonly tracked: boolean; readonly steps: ReadonlyArray<readonly Op[]> }
@@ -97,45 +102,54 @@ export async function runDifferentialFuzz(
         }
         if (r === 9) return { k: 'dynRes', id: ids++, tracked: tr(), writeFirst: int(2) === 0, writeSecond: int(2) === 0 }
         if (r === 10) return { k: 'spawn', label: `sp${labels++}`, tracked: tr(), body: makeOps(depth + 1, 1) }
-        if (r === 11) return { k: 'shared', lane: int(shared), tracked: tr(), body: makeOps(depth + 1, 1) }
+        if (r === 11) return { k: 'shared', lane: int(shared), slot: int(slots), tracked: tr(), body: makeOps(depth + 1, 1) }
         if (r === 12) return { k: 'work', tracked: tr(), body: makeOps(depth + 1, 1) }
         return { k: 'does', label: `d${labels++}`, tracked: tr(), steps: [makeOps(depth + 1, 1), makeOps(depth + 1, 1)] }
       }
       if (profile === 'timers') {
-        const r = int(17)
+        const r = int(21)
         if (r < 2) return { k: 'write', r: int(regs), v: 1 + int(4) }
         if (r === 2) return { k: 'now', id: ids++ }
         if (r === 3) return { k: 'monotonic', id: ids++ }
-        if (r < 7 && !leaf) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
-        if (r < 9) return { k: 'cancel', slot: int(slots) }
-        if (r < 11 && !leaf) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
-        if (r < 13) return { k: 'abort', ac: int(acs) }
-        if (r < 15 && !leaf) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: [] }
+        if (r === 4) return { k: 'waiting', id: ids++ }
+        if (r === 5) return { k: 'suspend' }
+        if (r === 6) return { k: 'resume' }
+        if (r === 7) return { k: 'close' }
+        if (r < 11 && !leaf) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
+        if (r < 13) return { k: 'cancel', slot: int(slots) }
+        if (r < 15 && !leaf) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
+        if (r < 17) return { k: 'abort', ac: int(acs) }
+        if (r < 19 && !leaf) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: [] }
         return { k: 'read', id: ids++, r: int(regs) }
       }
-      const r = int(28)
+      const r = int(33)
       if (r < 3) return { k: 'read', id: ids++, r: int(regs) }
       if (r < 6) return { k: 'write', r: int(regs), v: 1 + int(4) }
       if (r === 6) return { k: 'write2', r1: int(regs), r2: int(regs), v: 1 + int(4) }
       if (r < 9) return { k: 'inc', r: int(regs) }
       if (r === 9) return { k: 'now', id: ids++ }
       if (r === 10) return { k: 'monotonic', id: ids++ }
-      if (r < 13) return { k: 'cancel', slot: int(slots) }
-      if (r === 13) return { k: 'abort', ac: int(acs) }
+      if (r === 11) return { k: 'waiting', id: ids++ }
+      if (r === 12) return { k: 'suspend' }
+      if (r === 13) return { k: 'resume' }
+      if (r === 14) return { k: 'close' }
+      if (r < 17) return { k: 'cancel', slot: int(slots) }
+      if (r === 17) return { k: 'cancelLater', slot: int(slots) }
+      if (r === 18) return { k: 'abort', ac: int(acs) }
       if (leaf) return { k: 'write', r: int(regs), v: 1 + int(4) }
-      if (r < 16) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
-      if (r < 18) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
-      if (r === 18) return { k: 'spawn', label: `sp${labels++}`, tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r < 21) return { k: 'shared', lane: int(shared), tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r === 21) return { k: 'work', tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r === 22) return { k: 'breaks', tracked: tr(), body: makeOps(depth + 1, 1) }
-      if (r < 26) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: int(2) === 0 ? makeOps(depth + 1, 1) : [] }
-      if (r === 26) return { k: 'dynRes', id: ids++, tracked: tr(), writeFirst: int(2) === 0, writeSecond: int(2) === 0 }
+      if (r < 21) return { k: 'after', ms: int(3) * 10, slot: int(slots), body: makeOps(depth + 1, 1) }
+      if (r < 23) return { k: 'sleep', id: ids++, ms: int(3) * 10, ac: int(acs + 1) - 1, ok: makeOps(depth + 1, 1), bad: makeOps(depth + 1, 1) }
+      if (r === 23) return { k: 'spawn', label: `sp${labels++}`, tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r < 26) return { k: 'shared', lane: int(shared), slot: int(slots), tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r === 26) return { k: 'work', tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r === 27) return { k: 'breaks', tracked: tr(), body: makeOps(depth + 1, 1) }
+      if (r < 31) return { k: 'if', r: int(regs), eq: int(2), thenOps: makeOps(depth + 1, 1), elseOps: int(2) === 0 ? makeOps(depth + 1, 1) : [] }
+      if (r === 31) return { k: 'dynRes', id: ids++, tracked: tr(), writeFirst: int(2) === 0, writeSecond: int(2) === 0 }
       return { k: 'does', label: `d${labels++}`, tracked: tr(), steps: [makeOps(depth + 1, 1), makeOps(depth + 1, 1)] }
     }
 
     const setup = int(2) === 0
-      ? makeOps(1, 2).filter((op) => op.k === 'after' || op.k === 'sleep' || op.k === 'shared')
+      ? makeOps(1, 2).filter((op) => op.k === 'after' || op.k === 'sleep' || op.k === 'shared' || op.k === 'suspend')
       : []
     const numLanes = profile === 'branching' ? 3 : 2 + int(2)
     const lanes = Array.from({ length: numLanes }, () => ({
@@ -150,6 +164,8 @@ export async function runDifferentialFuzz(
     const regs = Array<number>(program.regs).fill(0)
     const slotTok = Array.from({ length: program.slots }, (_, i) => schedule.resource(`slot${i}`))
     const slots: Array<(() => void) | undefined> = Array(program.slots).fill(undefined)
+    const laterSlotTok = Array.from({ length: program.slots }, (_, i) => schedule.resource(`lslot${i}`))
+    const laterSlots: Array<(() => void) | undefined> = Array(program.slots).fill(undefined)
     const acTok = Array.from({ length: program.acs }, (_, i) => schedule.resource(`ac${i}`))
     const acs = Array.from({ length: program.acs }, () => new AbortController())
     const sharedLanes = Array.from({ length: program.shared }, (_, i) => ({ label: `shared${i}` }))
@@ -202,10 +218,26 @@ export async function runDifferentialFuzz(
         case 'monotonic':
           obs.set(`mono${op.id}`, String(schedule.clock.monotonic()))
           return
+        case 'waiting':
+          obs.set(`wait${op.id}`, String(schedule.clockControl.waiting()))
+          return
+        case 'suspend':
+          schedule.clockControl.suspend()
+          return
+        case 'resume':
+          schedule.clockControl.resume()
+          return
+        case 'close':
+          schedule.clockControl.close()
+          return
         case 'after': {
-          const cancel = schedule.clock.after(op.ms, () => runAll(op.body))
-          schedule.write(slotTok[op.slot]!)
-          slots[op.slot] = cancel
+          try {
+            const cancel = schedule.clock.after(op.ms, () => runAll(op.body))
+            schedule.write(slotTok[op.slot]!)
+            slots[op.slot] = cancel
+          } catch (error) {
+            if (!(error instanceof ClockClosedError)) throw error
+          }
           return
         }
         case 'cancel':
@@ -217,7 +249,7 @@ export async function runDifferentialFuzz(
           if (op.ac >= 0) schedule.read(acTok[op.ac]!)
           void schedule.clock.sleep(op.ms, signal ? { signal } : undefined).then(
             () => { obs.set(`sl${op.id}`, 'ok'); runAll(op.ok) },
-            () => { obs.set(`sl${op.id}`, 'aborted'); runAll(op.bad) },
+            (error) => { obs.set(`sl${op.id}`, error instanceof ClockClosedError ? 'closed' : 'aborted'); runAll(op.bad) },
           )
           return
         }
@@ -228,8 +260,15 @@ export async function runDifferentialFuzz(
         case 'spawn':
           schedule.later({ label: op.label }, () => runAll(op.body), { tracked: op.tracked })
           return
-        case 'shared':
-          schedule.later(sharedLanes[op.lane]!, () => runAll(op.body), { tracked: op.tracked })
+        case 'shared': {
+          const cancel = schedule.later(sharedLanes[op.lane]!, () => runAll(op.body), { tracked: op.tracked })
+          schedule.write(laterSlotTok[op.slot]!)
+          laterSlots[op.slot] = cancel
+          return
+        }
+        case 'cancelLater':
+          schedule.read(laterSlotTok[op.slot]!)
+          laterSlots[op.slot]?.()
           return
         case 'work':
           void schedule.work('w', 1, { tracked: op.tracked }).then(() => runAll(op.body))
@@ -256,7 +295,7 @@ export async function runDifferentialFuzz(
 
     return () => {
       const observed = [...obs].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join(',')
-      const state = `${regs.join(',')}|${observed}`
+      const state = `${regs.join(',')}|w=${schedule.clockControl.waiting()}|${observed}`
       states.add(state)
       if (failOnState !== undefined && state === failOnState) {
         throw new Error(`target state reached: ${state}`)
@@ -276,7 +315,13 @@ export async function runDifferentialFuzz(
     if (!full.complete) continue
 
     const dporStates = new Set<string>()
-    const dpor = await exploreFn(makeScenario(program, dporStates), { reduce: true, limit: maxFull })
+    const recordedRuns: RunRecord[] = []
+    const checkOnRun = options.replayFn !== undefined && completed % 25 === 0
+    const dpor = await exploreFn(makeScenario(program, dporStates), {
+      reduce: true,
+      limit: maxFull,
+      ...(checkOnRun ? { onRun: (run) => { recordedRuns.push(run) } } : {}),
+    })
     if (dpor.failure || !dpor.complete) {
       throw new Error(
         `Fuzz program #${completed} (profile=${profile}, seed=${options.seed}, attempt=${attempt}) failed/incomplete under DPOR (full=${full.orderings}, failure=${String(dpor.failure?.error)})`,
@@ -297,7 +342,17 @@ export async function runDifferentialFuzz(
       )
     }
 
-    // Periodically verify failure detection and exact replay() reproduction on a reachable non-initial state.
+    // Periodically verify onRun passing-trace replay parity and failure detection + replay() reproduction.
+    if (checkOnRun && options.replayFn) {
+      if (recordedRuns.length !== dpor.orderings || recordedRuns.some((r, idx) => r.ordering !== idx + 1 || 'error' in r)) {
+        throw new Error(`Fuzz program #${completed} onRun count/indexing mismatch (got ${recordedRuns.length}, expected ${dpor.orderings})`)
+      }
+      const samplePass = recordedRuns[recordedRuns.length - 1]!
+      const replayedPass = await options.replayFn(makeScenario(program, new Set()), samplePass.choices)
+      if ('error' in replayedPass || JSON.stringify(replayedPass.taken) !== JSON.stringify(samplePass.taken)) {
+        throw new Error(`Fuzz program #${completed} replay() did not reproduce onRun passing trace`)
+      }
+    }
     if (options.replayFn && fullSorted.length > 1 && completed % 25 === 0) {
       const target = fullSorted[fullSorted.length - 1]!
       const failed = await exploreFn(makeScenario(program, new Set(), target), { reduce: true, limit: maxFull })
