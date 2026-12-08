@@ -820,6 +820,116 @@ describe('MessageChannel handle lifecycle', () => {
         expect(removedOnClosed).toBe(true)
       }
     })
+
+    // 6. Exception hygiene & reentrancy on sleep()/close():
+    //    (a) close() settles every sleeper and rethrows the first cleanup error even when removeEventListener throws.
+    await everyOrder((schedule) => {
+      const err1 = new Error('close-remove-1')
+      const err2 = new Error('close-remove-2')
+      let s1Err: unknown
+      let s2Err: unknown
+      let s3Err: unknown
+      let s2Detached = false
+      let closeErr: unknown
+      const bad1 = { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() { throw err1 } } as unknown as AbortSignal
+      const good2 = { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() { s2Detached = true } } as unknown as AbortSignal
+      const bad3 = { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() { throw err2 } } as unknown as AbortSignal
+      void schedule.clock.sleep(10, { signal: bad1 }).catch((e) => { s1Err = e })
+      void schedule.clock.sleep(20, { signal: good2 }).catch((e) => { s2Err = e })
+      void schedule.clock.sleep(30, { signal: bad3 }).catch((e) => { s3Err = e })
+      try { schedule.clockControl.close() } catch (e) { closeErr = e }
+      return () => {
+        expect(closeErr).toBe(err1)
+        expect(s1Err).toBeInstanceOf(ClockClosedError)
+        expect(s2Err).toBeInstanceOf(ClockClosedError)
+        expect(s3Err).toBeInstanceOf(ClockClosedError)
+        expect(s2Detached).toBe(true)
+      }
+    })
+
+    //    (b) Reentrant abort of s2 during s1's close() cleanup settles s2 once without duplicate removeEventListener.
+    await everyOrder((schedule) => {
+      const ac2 = new AbortController()
+      let s2Removes = 0
+      const origRemove2 = ac2.signal.removeEventListener.bind(ac2.signal)
+      ac2.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+        s2Removes++
+        return origRemove2(...args)
+      }) as AbortSignal['removeEventListener']
+      let s2Err: unknown
+      const reentrant1 = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {},
+        removeEventListener() { ac2.abort('reentrant-abort') },
+      } as unknown as AbortSignal
+      void schedule.clock.sleep(10, { signal: reentrant1 }).catch(() => {})
+      void schedule.clock.sleep(20, { signal: ac2.signal }).catch((e) => { s2Err = e })
+      schedule.clockControl.close()
+      return () => {
+        expect(s2Err).toBe('reentrant-abort')
+        expect(s2Removes).toBe(1)
+      }
+    })
+
+    //    (c) Stale second abort event on a non-standard signal that ignores removeEventListener is a no-op,
+    //        and reentrant close() inside addEventListener still detaches the listener after attachment.
+    await everyOrder((schedule) => {
+      let savedOnAbort: (() => void) | undefined
+      let staleRemoves = 0
+      const stickySignal = {
+        aborted: false,
+        reason: new Error('sticky'),
+        addEventListener(_type: string, fn: () => void) { savedOnAbort = fn },
+        removeEventListener() { staleRemoves++ },
+      }
+      void schedule.clock.sleep(10, { signal: stickySignal as unknown as AbortSignal }).catch(() => {})
+      stickySignal.aborted = true
+      savedOnAbort!()
+      savedOnAbort!()
+
+      const order: string[] = []
+      let reentrantCloseErr: unknown
+      const closeDuringAdd = {
+        aborted: false,
+        reason: undefined,
+        addEventListener() {
+          order.push('add-start')
+          schedule.clockControl.close()
+          order.push('add-end')
+        },
+        removeEventListener() { order.push('remove') },
+      } as unknown as AbortSignal
+      void schedule.clock.sleep(10, { signal: closeDuringAdd }).catch((e) => { reentrantCloseErr = e })
+      return () => {
+        expect(staleRemoves).toBe(1)
+        expect(reentrantCloseErr).toBeInstanceOf(ClockClosedError)
+        expect(order).toEqual(['add-start', 'add-end', 'remove'])
+        expect(schedule.clockControl.waiting()).toBe(0)
+      }
+    })
+
+    //    (d) Throwing removeEventListener during onAbort or timer resolution still cancels/settles the sleep cleanly.
+    await everyOrder((schedule) => {
+      let onAbortFn: (() => void) | undefined
+      let abortErr: unknown
+      let abortCaught: unknown
+      const reason = new Error('abort-with-bad-remove')
+      const badAbortSignal = {
+        aborted: false,
+        reason,
+        addEventListener(_type: string, fn: () => void) { onAbortFn = fn },
+        removeEventListener() { throw new Error('abort-remove-boom') },
+      }
+      void schedule.clock.sleep(10, { signal: badAbortSignal as unknown as AbortSignal }).catch((e) => { abortErr = e })
+      badAbortSignal.aborted = true
+      try { onAbortFn!() } catch (e) { abortCaught = e }
+      expect(schedule.clockControl.waiting()).toBe(0)
+      return () => {
+        expect(abortErr).toBe(reason)
+        expect((abortCaught as Error).message).toBe('abort-remove-boom')
+      }
+    })
   })
 
   it('returns an idempotent cancel function from schedule.later() that removes queued tasks before they run', async () => {

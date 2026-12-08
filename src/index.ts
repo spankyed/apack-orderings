@@ -346,6 +346,21 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
   const timers: Array<Task & { readonly due: number }> = []
   const sleepCleanups = new Set<() => void>()
   const sleepClosers = new Set<() => void>()
+  const runAllBestEffort = (fns: ReadonlySet<() => void>): void => {
+    let firstError: unknown
+    let failed = false
+    for (const fn of [...fns]) {
+      try {
+        fn()
+      } catch (error) {
+        if (!failed) {
+          failed = true
+          firstError = error
+        }
+      }
+    }
+    if (failed) throw firstError
+  }
   const scheduleTimer = (ms: number, run: () => void): (() => void) => {
     assertFiniteWait(ms)
     if (clockClosed) throw new ClockClosedError()
@@ -390,29 +405,41 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
         signal?.removeEventListener('abort', onAbort)
       }
       const onAbort = (): void => {
-        if (!signal!.aborted) return
-        cleanup()
-        cancel?.()
-        reject(signal!.reason)
+        if (settled || !signal!.aborted) return
+        try {
+          cleanup()
+        } finally {
+          cancel?.()
+          reject(signal!.reason)
+        }
       }
       const onClose = (): void => {
-        cleanup()
-        reject(new ClockClosedError())
+        if (settled) return
+        try {
+          cleanup()
+        } finally {
+          reject(new ClockClosedError())
+        }
       }
-      sleepCleanups.add(cleanup)
-      sleepClosers.add(onClose)
       try {
         signal?.addEventListener('abort', onAbort)
-        if (settled) return
         if (signal?.aborted) { onAbort(); return }
         cancel = scheduleTimer(ms, () => {
-          cleanup()
-          if (signal?.aborted) { reject(signal.reason); return }
-          resolve()
+          try {
+            cleanup()
+          } finally {
+            if (signal?.aborted) reject(signal.reason)
+            else resolve()
+          }
         })
+        sleepCleanups.add(cleanup)
+        sleepClosers.add(onClose)
       } catch (error) {
-        cleanup()
-        reject(error)
+        try {
+          cleanup()
+        } finally {
+          reject(error)
+        }
       }
     }),
   })
@@ -439,7 +466,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       clockClosed = true
       clockSuspended = false
       timers.length = 0
-      for (const onClose of [...sleepClosers]) onClose()
+      runAllBestEffort(sleepClosers)
     },
   })
   const schedule: Schedule = Object.freeze<Schedule>({
@@ -554,8 +581,11 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     await check()
   } catch (error) { made.error = error } finally {
     activeStep = undefined
-    for (const cleanup of [...sleepCleanups]) cleanup()
-    if (--activeRuns === 0) hold!.unref?.()
+    try {
+      runAllBestEffort(sleepCleanups)
+    } finally {
+      if (--activeRuns === 0) hold!.unref?.()
+    }
   }
   return made
 }

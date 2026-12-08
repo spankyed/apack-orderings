@@ -84,4 +84,37 @@ describe('Node process exit lifecycle', () => {
     expect(result.stderr).toBe('')
     expect(result.stdout).toBe('1,20')
   })
+
+  it('unrefs MessageChannel and exits cleanly even when a pending sleep signal throws during teardown removeEventListener', () => {
+    const result = runNode(`
+      import { explore } from ${JSON.stringify(entryUrl)}
+      let secondDetached = false
+      try {
+        await explore((schedule) => {
+          const badSignal = {
+            aborted: false,
+            reason: undefined,
+            addEventListener() {},
+            removeEventListener() { throw new Error('teardown-remove-boom') },
+          }
+          const goodSignal = {
+            aborted: false,
+            reason: undefined,
+            addEventListener() {},
+            removeEventListener() { secondDetached = true },
+          }
+          void schedule.clock.sleep(10, { signal: badSignal }).catch(() => {})
+          void schedule.clock.sleep(20, { signal: goodSignal }).catch(() => {})
+          schedule.clockControl.suspend()
+          return () => {}
+        })
+      } catch (err) {
+        console.log('caught:' + err.message + ':' + secondDetached)
+      }
+    `)
+    expect(result.signal).toBeNull()
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe('caught:teardown-remove-boom:true')
+  })
 })
