@@ -1,13 +1,14 @@
 // Optimal Dynamic Partial-Order Reduction (Abdulla et al., JACM 2017, Algorithm 2: Wakeup Trees).
 //
 // Operates on trace steps produced by `once()` without any state checkpointing. Each step records its canonical
-// lane identity, which earlier step created it (`pushedBy`), whether it cancelled or preempted a previously-pending
-// timer, and the opaque resource tokens it read or wrote (`StepAccess`). Untracked tasks set `global = true` and
-// conflict with everything, keeping reduction sound by default.
+// lane identity, which earlier step created it (`pushedBy`), which previously-ready lanes it disabled or preempted
+// (`disabledLanes`), and the opaque resource tokens it read or wrote (`StepAccess`). Untracked tasks set `global = true`
+// and conflict with everything, keeping reduction sound by default.
 
 /** Resource accesses observed while a step (and its settled microtasks) ran, keyed by canonical run-invariant IDs. */
 export interface StepAccess {
   global: boolean
+  readonly unknown?: true
   readonly reads: Set<string>
   readonly writes: Set<string>
 }
@@ -17,7 +18,7 @@ export interface TraceStep {
   readonly laneId: string
   readonly what: string
   readonly pushedBy: number
-  readonly preemptedClock: boolean
+  readonly disabledLanes: readonly string[]
   readonly access: StepAccess
   readonly readyLaneIds: readonly string[]
 }
@@ -33,8 +34,10 @@ export interface WutNode {
   readonly children: Array<{ readonly laneId: string; readonly access: StepAccess; readonly node: WutNode }>
 }
 
-export const GLOBAL_ACCESS: StepAccess = Object.freeze({
+/** Access placeholder for an unobserved disabling wakeup: may conflict with anything, definitely conflicts only with known-global steps. */
+export const UNKNOWN_ACCESS: StepAccess = Object.freeze({
   global: true,
+  unknown: true,
   reads: new Set<string>(),
   writes: new Set<string>(),
 })
@@ -45,12 +48,19 @@ export const makeAccess = (tracked: boolean): StepAccess => ({
   writes: new Set<string>(),
 })
 
-/** Whether two steps' resource accesses conflict (`global`, `W/W`, or `R/W`). Symmetric. */
+/** Whether two steps' resource accesses may conflict (`global`, `W/W`, or `R/W`). Symmetric. */
 export const conflicts = (a: StepAccess, b: StepAccess): boolean => {
   if (a.global || b.global) return true
   for (const resource of a.writes) if (b.writes.has(resource) || b.reads.has(resource)) return true
   for (const resource of b.writes) if (a.reads.has(resource)) return true
   return false
+}
+
+/** Whether two steps' resource accesses definitely conflict (used to prove a sleeper or left sibling will wake). */
+const definitelyConflicts = (a: StepAccess, b: StepAccess): boolean => {
+  if (a.unknown) return b.global && !b.unknown
+  if (b.unknown) return a.global
+  return conflicts(a, b)
 }
 
 export const makeWutNode = (): WutNode => ({ children: [] })
@@ -87,7 +97,7 @@ const hasCoveringLeaf = (
     const child = node.children[i]!
     const hit = stepSubsumes(child, rem)
     if (!hit) continue
-    const wakes = (acc: StepAccess): boolean => conflicts(acc, child.access) && conflicts(acc, hit.target)
+    const wakes = (acc: StepAccess): boolean => definitelyConflicts(acc, child.access) && definitelyConflicts(acc, hit.target)
     const nextMustWake = mustWake.filter((acc) => !wakes(acc))
     for (let left = 0; left < i; left++) {
       const leftAcc = node.children[left]!.access
@@ -171,10 +181,10 @@ export const findWakeups = (steps: readonly TraceStep[]): Wakeup[] => {
       // Stryker disable next-line EqualityOperator: at w === words, rowJ[words] is undefined and Uint32Array ignores out-of-bounds writes.
       for (let w = 0; w < words; w++) rowI[w]! |= rowJ[w]!
     }
-    // Disabling / preemption: timer operations are globally conflicting, so `clock` can never persist in `sleep`
-    // across a step; emitting a single `['clock']` wakeup suffices when `i` cancels or preempts a pending timer.
-    if (stepI.preemptedClock) {
-      found.push({ depth: i, seq: [{ laneId: 'clock', access: GLOBAL_ACCESS }] })
+    // Disabling / preemption: timer and cross-lane cancellation operations are globally conflicting, so disabled lanes
+    // cannot persist in `sleep` across a step; emitting a single `[laneId]` wakeup suffices for each disabled lane.
+    for (const laneId of stepI.disabledLanes) {
+      found.push({ depth: i, seq: [{ laneId, access: UNKNOWN_ACCESS }] })
     }
   }
 

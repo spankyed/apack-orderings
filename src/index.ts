@@ -50,8 +50,19 @@ export interface TaskOptions {
 type Task = {
   readonly what: string
   readonly tracked: boolean
-  readonly pushedBy: number
+  pushedBy: number
   run(): void
+}
+
+/**
+ * Thrown by `clock.after()`, or rejected from `clock.sleep()`, once `schedule.clockControl.close()` is called.
+ * Match structurally by name (`error?.name === 'ClockClosedError'`) for cross-package parity with `@apackdev/clock`.
+ */
+export class ClockClosedError extends Error {
+  constructor() {
+    super('The clock is closed; nothing new may be asked of it')
+    this.name = 'ClockClosedError'
+  }
 }
 
 /** A clock a schedule owns: it reads what its timers have moved it to, and never the time it is. */
@@ -62,26 +73,42 @@ export interface Clock {
   monotonic(): number
   /**
    * Runs `run` once, `ms` from now, when the schedule gets to it. Returns an idempotent cancel function.
-   * Negative finite waits are treated as `0`. Throws `RangeError` for a non-finite `ms` or overflowing deadline.
+   * Negative finite waits are treated as `0`. Throws `RangeError` for a non-finite `ms` or overflowing deadline,
+   * and `ClockClosedError` once closed.
    * Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness.
    */
   after(ms: number, run: () => void): () => void
   /**
    * Resolves `ms` from now, when the schedule gets to it. Rejects with `RangeError` for a non-finite `ms` or
-   * overflowing deadline, or with `options.signal.reason` if aborted. Timer scheduling, cancellation, and firing are
-   * currently globally conflicting under reduction for soundness; if a tracked task can abort the `AbortController`
-   * before `sleep()` is called, guard that controller with a `Resource`.
+   * overflowing deadline, with `options.signal.reason` if aborted, or with `ClockClosedError` once closed.
+   * Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness;
+   * if a tracked task can abort the `AbortController` before `sleep()` is called, guard that controller with a `Resource`.
    */
   sleep(ms: number, options?: { readonly signal?: AbortSignal }): Promise<void>
 }
 
+/** Host-owned lifecycle controls for `schedule.clock`, separate from the consumer `Clock` interface. */
+export interface ClockControl {
+  /** How many timers currently wait on `schedule.clock`. */
+  waiting(): number
+  /** Suspends `schedule.clock`: pending timers do not fire until `resume()`, while external lanes keep running. */
+  suspend(): void
+  /** Resumes `schedule.clock` so pending timers may fire again. */
+  resume(): void
+  /** Closes `schedule.clock`: cancels pending timers, rejects pending sleeps with `ClockClosedError`, and refuses later waits. */
+  close(): void
+}
+
 export interface Schedule {
   /**
-   * Runs something after whatever is ahead of it in its lane. What a system or a link is given as `later`.
+   * Runs something after whatever is ahead of it in its lane, returning an idempotent cancel function that removes
+   * the queued task if it has not yet run. What a system or a link is given as `later`.
+   * Ignoring the cancel handle preserves fine-grained `push:<lane>` conflict tracking; calling `cancel()` marks
+   * the cancelling step globally conflicting under reduction for soundness.
    * Dynamically created lanes (first pushed inside a step rather than setup) fall back to label-based push conflict
    * tracking, so distinct dynamic lanes should use distinct labels for best reduction.
    */
-  later(lane: Lane, run: () => void, options?: TaskOptions): void
+  later(lane: Lane, run: () => void, options?: TaskOptions): () => void
   /**
    * A lane of the spec's own: things done one after another, such as what a user clicks. Pass a string label for
    * globally conflicting steps (default), or `{ label, tracked: true }` when every action goes through tracked state.
@@ -115,12 +142,26 @@ export interface Schedule {
    * resource. Safe no-op outside a task.
    */
   write(resource: Resource): void
-  /** The scenario's clock, which the schedule moves. */
+  /** The scenario's consumer clock, which the schedule moves. */
   readonly clock: Clock
+  /** Host-owned lifecycle controls (`waiting`, `suspend`, `resume`, `close`) for `schedule.clock`. */
+  readonly clockControl: ClockControl
 }
 
 /** What a scenario is: it builds what it checks from the schedule, and returns what must hold once all is at rest. */
 export type Scenario = (schedule: Schedule) => () => void | Promise<void>
+
+/** Summary of one completed exploration run passed to `onRun`. */
+export interface RunRecord {
+  /** 1-based index of this run within `explore()` or `sample()`. */
+  readonly ordering: number
+  /** Choice indices made at multi-lane decision points; pass directly to `replay()`. */
+  readonly choices: readonly number[]
+  /** Step labels executed in order. */
+  readonly taken: readonly string[]
+  /** Present when the run threw an error or failed its post-condition check. */
+  readonly error?: unknown
+}
 
 /** Options for `explore()` and `everyOrder()`. */
 export interface ExploreOptions {
@@ -131,6 +172,8 @@ export interface ExploreOptions {
    * tasks opt into `{ tracked: true }`. Set `false` to explore every linear interleaving regardless of tracking.
    */
   readonly reduce?: boolean
+  /** Optional observer invoked once per completed run with its 1-based ordering index, replay `choices`, and `taken` steps. */
+  readonly onRun?: (run: RunRecord) => void
 }
 
 /** Options for `auditIndependence()`. */
@@ -250,7 +293,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     readonly access: StepAccess
     readonly nextSpawn: () => number
     readonly nextResource: () => number
-    preemptedClock: boolean
+    readonly headBefore: ReadonlyMap<string, Task>
   } | undefined
 
   const recordReadId = (id: string): void => { activeStep?.access.reads.add(id) }
@@ -277,31 +320,57 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
 
   const pushedByNow = (): number => (activeStep ? activeStep.index : -1)
 
-  const into = (lane: object, what: string, tracked: boolean, run: () => void, shared = false): void => {
+  const into = (lane: object, what: string, tracked: boolean, run: () => void, shared = false): (() => void) => {
     const id = idFor(lane)
     if (shared) recordWriteId(id.includes('.') ? `push:dyn:${what}` : `push:${id}`)
     // Stryker disable next-line all: tracking private lanes only enables O(1) cleanup once drained; skipping it is behaviorally identical.
     else privateLanes.add(id)
-    ;(lanes.get(id) ?? lanes.set(id, []).get(id)!).push({ what, tracked, pushedBy: pushedByNow(), run })
+    const creator = pushedByNow()
+    const task: Task = { what, tracked, pushedBy: creator, run }
+    const queue = lanes.get(id) ?? lanes.set(id, []).get(id)!
+    queue.push(task)
     wake()
+    return () => {
+      markGlobal()
+      const index = queue.indexOf(task)
+      if (index >= 0) queue.splice(index, 1)
+    }
   }
 
   // The clock's timers: a lane kept in the order they are due, and of two due at once, the one set first.
-  // Timer scheduling, cancellation, and firing are marked globally conflicting so the shared priority-queue `clock`
-  // lane cannot violate wakeup-tree DPOR's non-disabling / stable-identity assumptions.
+  // Timer scheduling, cancellation, lifecycle transitions, and firing are marked globally conflicting so the shared
+  // priority-queue `clock` lane cannot violate wakeup-tree DPOR's non-disabling / stable-identity assumptions.
   let time = 0
+  let clockClosed = false
+  let clockSuspended = false
   const timers: Array<Task & { readonly due: number }> = []
   const sleepCleanups = new Set<() => void>()
+  const sleepClosers = new Set<() => void>()
+  const runAllBestEffort = (fns: ReadonlySet<() => void>): void => {
+    let firstError: unknown
+    let failed = false
+    for (const fn of [...fns]) {
+      try {
+        fn()
+      } catch (error) {
+        if (!failed) {
+          failed = true
+          firstError = error
+        }
+      }
+    }
+    if (failed) throw firstError
+  }
   const scheduleTimer = (ms: number, run: () => void): (() => void) => {
     assertFiniteWait(ms)
+    if (clockClosed) throw new ClockClosedError()
     const due = time + Math.max(0, ms)
     if (!Number.isFinite(due)) throw new RangeError(`A clock wait of ${String(ms)} ms overflows the scenario clock`)
     markGlobal()
-    const creator = pushedByNow()
     const timer: Task & { readonly due: number } = {
       what: `the clock: ${due} ms`,
       tracked: false,
-      pushedBy: creator,
+      pushedBy: pushedByNow(),
       due,
       run: () => {
         time = due
@@ -310,20 +379,13 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     }
     let at = timers.length
     while (at > 0 && timers[at - 1]!.due > due) at--
-    const step = activeStep
-    if (step && timers.some((existing) => existing.pushedBy !== step.index)) {
-      step.preemptedClock = true
-    }
     timers.splice(at, 0, timer)
     lanes.set('clock', timers)
     wake()
     return () => {
       markGlobal()
       const index = timers.indexOf(timer)
-      if (index >= 0) {
-        if (activeStep && creator !== activeStep.index) activeStep.preemptedClock = true
-        timers.splice(index, 1)
-      }
+      if (index >= 0) timers.splice(index, 1)
     }
   }
   const clock: Clock = Object.freeze<Clock>({
@@ -334,28 +396,82 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       assertFiniteWait(ms)
       const signal = options?.signal
       if (signal?.aborted) { reject(signal.reason); return }
-      let cancel!: () => void
+      let settled = false
+      let cancel: (() => void) | undefined
       const cleanup = (): void => {
+        settled = true
         sleepCleanups.delete(cleanup)
-        signal!.removeEventListener('abort', onAbort)
+        sleepClosers.delete(onClose)
+        signal?.removeEventListener('abort', onAbort)
       }
       const onAbort = (): void => {
-        cleanup()
-        cancel()
-        reject(signal!.reason)
+        if (settled || !signal!.aborted) return
+        try {
+          cleanup()
+        } finally {
+          cancel?.()
+          reject(signal!.reason)
+        }
       }
-      cancel = scheduleTimer(ms, () => {
-        if (signal) cleanup()
-        resolve()
-      })
-      if (signal) {
+      const onClose = (): void => {
+        if (settled) return
+        try {
+          cleanup()
+        } finally {
+          reject(new ClockClosedError())
+        }
+      }
+      try {
+        signal?.addEventListener('abort', onAbort)
+        if (signal?.aborted) { onAbort(); return }
+        cancel = scheduleTimer(ms, () => {
+          try {
+            cleanup()
+          } finally {
+            if (signal?.aborted) reject(signal.reason)
+            else resolve()
+          }
+        })
         sleepCleanups.add(cleanup)
-        signal.addEventListener('abort', onAbort)
+        sleepClosers.add(onClose)
+      } catch (error) {
+        try {
+          cleanup()
+        } finally {
+          reject(error)
+        }
       }
     }),
   })
+  const clockControl: ClockControl = Object.freeze<ClockControl>({
+    waiting: () => timers.length,
+    suspend: () => {
+      if (clockClosed || clockSuspended) return
+      markGlobal()
+      clockSuspended = true
+    },
+    resume: () => {
+      if (!clockSuspended) return
+      markGlobal()
+      clockSuspended = false
+      if (!activeStep?.headBefore.has('clock')) {
+        const enabledBy = pushedByNow()
+        for (const timer of timers) timer.pushedBy = enabledBy
+      }
+      wake()
+    },
+    close: () => {
+      if (clockClosed) return
+      markGlobal()
+      clockClosed = true
+      clockSuspended = false
+      timers.length = 0
+      runAllBestEffort(sleepClosers)
+    },
+  })
   const schedule: Schedule = Object.freeze<Schedule>({
     clock,
+    clockControl,
     resource: (label) => {
       const id = activeStep
         ? `res:${activeStep.laneId}.${activeStep.laneSeq}:${activeStep.nextResource()}`
@@ -395,7 +511,9 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     await settled()
     for (;;) {
       const ready: ReadyLane[] = []
-      for (const [laneId, queue] of lanes) if (queue.length) ready.push({ laneId, queue })
+      for (const [laneId, queue] of lanes) {
+        if (queue.length && !(clockSuspended && laneId === 'clock')) ready.push({ laneId, queue })
+      }
       if (!ready.length && away) {
         await new Promise<void>((resolve) => { landed = resolve })
         await settled()
@@ -423,6 +541,11 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       const access = makeAccess(task.tracked)
       if (task.tracked) made.anyTracked = true
       const readyLaneIds = ready.map((entry) => entry.laneId)
+      const headBefore = new Map<string, Task>()
+      for (const entry of ready) {
+        // Stryker disable next-line ConditionalExpression: self-lane wakeups are always subsumed by `wut.children[0]` in `insertWut`, so skipping `picked.laneId` only avoids spurious self-entries.
+        if (entry.laneId !== picked.laneId) headBefore.set(entry.laneId, entry.queue[0]!)
+      }
       activeStep = {
         index: stepDepth,
         laneId: picked.laneId,
@@ -430,7 +553,7 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
         access,
         nextSpawn: makeCounter(),
         nextResource: makeCounter(),
-        preemptedClock: false,
+        headBefore,
       }
       made.taken.push(task.what)
       try {
@@ -439,11 +562,16 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
       } finally {
         const finished = activeStep
         activeStep = undefined
+        const disabledLanes: string[] = []
+        for (const [laneId, wasHead] of finished.headBefore) {
+          const nowHead = clockSuspended && laneId === 'clock' ? undefined : lanes.get(laneId)![0]
+          if (nowHead !== wasHead) disabledLanes.push(laneId)
+        }
         made.steps.push({
           laneId: finished.laneId,
           what: task.what,
           pushedBy: task.pushedBy,
-          preemptedClock: finished.preemptedClock,
+          disabledLanes,
           access: finished.access,
           readyLaneIds,
         })
@@ -453,8 +581,11 @@ async function once(scenario: Scenario, choose: StepChooser, chooseSingle = fals
     await check()
   } catch (error) { made.error = error } finally {
     activeStep = undefined
-    for (const cleanup of [...sleepCleanups]) cleanup()
-    if (--activeRuns === 0) hold!.unref?.()
+    try {
+      runAllBestEffort(sleepCleanups)
+    } finally {
+      if (--activeRuns === 0) hold!.unref?.()
+    }
   }
   return made
 }
@@ -469,10 +600,25 @@ export interface Explored {
   readonly failure?: { readonly choices: readonly number[]; readonly taken: readonly string[]; readonly error: unknown }
 }
 
+const emitRun = (onRun: ((run: RunRecord) => void) | undefined, ordering: number, made: Run): void => {
+  onRun?.(Object.freeze({
+    ordering,
+    choices: Object.freeze([...made.choices]),
+    taken: Object.freeze([...made.taken]),
+    ...('error' in made ? { error: made.error } : {}),
+  }))
+}
+
 /** Unreduced exhaustive prefix search (used when `reduce: false` or when no task opted into `{ tracked: true }`). */
-async function exploreUnreduced(scenario: Scenario, limit: number, first: Run): Promise<Explored> {
+async function exploreUnreduced(
+  scenario: Scenario,
+  limit: number,
+  first: Run,
+  onRun: ((run: RunRecord) => void) | undefined,
+): Promise<Explored> {
   let made = first
   for (let orderings = 1; ; orderings++) {
+    emitRun(onRun, orderings, made)
     if ('error' in made) return { orderings, complete: false, failure: { choices: made.choices, taken: made.taken, error: made.error } }
     let last = made.choices.length - 1
     // Stryker disable next-line ConditionalExpression: at last === -1, undefined + 1 is NaN and NaN >= undefined is false.
@@ -501,7 +647,12 @@ async function exploreUnreduced(scenario: Scenario, limit: number, first: Run): 
 }
 
 /** Optimal DPOR exploration with wakeup trees (Abdulla et al., JACM 2017, Algorithm 2). */
-async function exploreOptimal(scenario: Scenario, limit: number, first: Run): Promise<Explored> {
+async function exploreOptimal(
+  scenario: Scenario,
+  limit: number,
+  first: Run,
+  onRun: ((run: RunRecord) => void) | undefined,
+): Promise<Explored> {
   interface Frame {
     readonly sleep: Map<string, StepAccess>
     readonly wut: WutNode
@@ -596,6 +747,7 @@ async function exploreOptimal(scenario: Scenario, limit: number, first: Run): Pr
     if (replayError) throw replayError
     if (made.error !== SLEEP_BLOCKED) {
       orderings++
+      emitRun(onRun, orderings, made)
       if ('error' in made) {
         failure = { choices: made.choices, taken: made.taken, error: made.error }
         return undefined
@@ -626,6 +778,7 @@ async function exploreOptimal(scenario: Scenario, limit: number, first: Run): Pr
   }
 
   // Seed initial stack directly from Ordering 1 without re-running it.
+  emitRun(onRun, 1, first)
   let rootCursor = makeWutNode()
   for (const step of first.steps) {
     const nextNode = makeWutNode()
@@ -650,22 +803,29 @@ export async function explore(scenario: Scenario, options: ExploreOptions = {}):
     throw new RangeError(`explore expects limit to be a positive safe integer or Infinity, and was given ${String(limit)}`)
   }
   const first = await once(scenario, () => 0)
-  if (options.reduce === false || !first.anyTracked) return exploreUnreduced(scenario, limit, first)
-  if ('error' in first) return { orderings: 1, complete: false, failure: { choices: first.choices, taken: first.taken, error: first.error } }
-  return exploreOptimal(scenario, limit, first)
+  if (options.reduce === false || !first.anyTracked) return exploreUnreduced(scenario, limit, first, options.onRun)
+  if ('error' in first) {
+    emitRun(options.onRun, 1, first)
+    return { orderings: 1, complete: false, failure: { choices: first.choices, taken: first.taken, error: first.error } }
+  }
+  return exploreOptimal(scenario, limit, first, options.onRun)
 }
 
 /**
  * Runs a scenario under orderings chosen at random from a 32-bit unsigned integer `seed`, for one with too many to
  * run them all.
  */
-export async function sample(scenario: Scenario, options: { seed: number; runs: number }): Promise<Explored> {
-  const { seed, runs } = options
+export async function sample(
+  scenario: Scenario,
+  options: { readonly seed: number; readonly runs: number; readonly onRun?: (run: RunRecord) => void },
+): Promise<Explored> {
+  const { seed, runs, onRun } = options
   assertUint32('sample', seed)
   assertPositiveInt('sample', 'runs', runs)
   const random = makePrng(seed)
   for (let orderings = 1; orderings <= runs; orderings++) {
     const made = await once(scenario, (_stepDepth, _choiceDepth, ready) => Math.floor(random() * ready.length))
+    emitRun(onRun, orderings, made)
     if ('error' in made) return { orderings, complete: false, failure: { choices: made.choices, taken: made.taken, error: made.error } }
   }
   return { orderings: runs, complete: false }
