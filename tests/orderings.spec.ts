@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { everyOrder, explore, replay, sample, type Clock, type Scenario } from '../src/index.ts'
+import { ClockClosedError, everyOrder, explore, replay, sample, type Clock, type RunRecord, type Scenario } from '../src/index.ts'
 
 /** Two lanes of two things each, and the order they ran in. `seen` collects every order run. */
 const twoByTwo = (seen: string[], fails?: string): Scenario => (schedule) => {
@@ -530,6 +530,192 @@ describe('MessageChannel handle lifecycle', () => {
       expect(created).toBe(2)
     },
   )
+
+  it('observes every completed run via onRun in explore() and sample(), enabling direct replay of passing schedules', async () => {
+    const records: RunRecord[] = []
+    const scenario: Scenario = (schedule) => {
+      const log: string[] = []
+      schedule.does('a', ['1', () => { log.push('a1') }])
+      schedule.does('b', ['1', () => { log.push('b1') }])
+      return () => { expect(log).toHaveLength(2) }
+    }
+    const explored = await explore(scenario, { reduce: false, onRun: (run) => { records.push(run) } })
+    expect(explored).toEqual({ orderings: 2, complete: true })
+    expect(records).toEqual([
+      { ordering: 1, choices: [0], taken: ['a: 1', 'b: 1'] },
+      { ordering: 2, choices: [1], taken: ['b: 1', 'a: 1'] },
+    ])
+    expect('error' in records[0]!).toBe(false)
+    // Replaying the second passing run's choices directly reproduces its exact taken steps.
+    expect(await replay(scenario, records[1]!.choices)).toEqual({ taken: ['b: 1', 'a: 1'] })
+
+    // Failing run in explore() reports error on RunRecord.
+    const failRecords: RunRecord[] = []
+    const failing = await explore((schedule) => {
+      let n = 0
+      schedule.does('a', ['1', () => { n = 1 }])
+      schedule.does('b', ['1', () => { n = 2 }])
+      return () => { if (n === 1) throw new Error('a-last') }
+    }, { reduce: false, onRun: (run) => { failRecords.push(run) } })
+    expect(failing.complete).toBe(false)
+    expect(failRecords).toHaveLength(2)
+    expect('error' in failRecords[0]!).toBe(false)
+    expect(failRecords[1]!.ordering).toBe(2)
+    expect(failRecords[1]!.error).toBeInstanceOf(Error)
+    expect((failRecords[1]!.error as Error).message).toBe('a-last')
+
+    // sample() invokes onRun for passing and failing sampled runs.
+    const sampled: RunRecord[] = []
+    await sample(scenario, { seed: 7, runs: 3, onRun: (run) => { sampled.push(run) } })
+    expect(sampled.map((r) => r.ordering)).toEqual([1, 2, 3])
+    expect(sampled.every((r) => !('error' in r))).toBe(true)
+
+    const sampledFail: RunRecord[] = []
+    const sf = await sample((schedule) => {
+      schedule.does('a', ['1', () => {}])
+      return () => { throw new Error('sample-boom') }
+    }, { seed: 1, runs: 2, onRun: (run) => { sampledFail.push(run) } })
+    expect(sf.orderings).toBe(1)
+    expect(sampledFail).toHaveLength(1)
+    expect((sampledFail[0]!.error as Error).message).toBe('sample-boom')
+  })
+
+  it('supports host clockControl (waiting, suspend, resume, close) and ignores synthetic non-aborted abort events on sleep()', async () => {
+    // 1. close() cancels pending timers, rejects pending sleeps with ClockClosedError, refuses later asks, and is idempotent.
+    const outcomes = new Set<string>()
+    const exploredClose = await explore((schedule) => {
+      let timerFired = false
+      let sleepStatus = 'pending'
+      let afterClosedErr: unknown
+      let sleepClosedErr: unknown
+      const ac = new AbortController()
+      let listenersRemoved = false
+      const origRemove = ac.signal.removeEventListener.bind(ac.signal)
+      ac.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+        listenersRemoved = true
+        return origRemove(...args)
+      }) as AbortSignal['removeEventListener']
+
+      schedule.clock.after(10, () => { timerFired = true })
+      void schedule.clock.sleep(20, { signal: ac.signal }).then(
+        () => { sleepStatus = 'resolved' },
+        (err) => { sleepStatus = err instanceof ClockClosedError ? `closed:${err.name}:${err.message}` : `other:${String(err)}` },
+      )
+      expect(schedule.clockControl.waiting()).toBe(2)
+
+      schedule.does('host', [
+        'close',
+        () => {
+          schedule.clockControl.close()
+          // Idempotent second close and suspend-after-close do nothing.
+          schedule.clockControl.close()
+          schedule.clockControl.suspend()
+          expect(schedule.clockControl.waiting()).toBe(0)
+          try { schedule.clock.after(1, () => {}) } catch (e) { afterClosedErr = e }
+          void schedule.clock.sleep(1).catch((e) => { sleepClosedErr = e })
+        },
+      ])
+
+      return () => {
+        expect(schedule.clockControl.waiting()).toBe(0)
+        expect(listenersRemoved).toBe(true)
+        expect(afterClosedErr).toBeInstanceOf(ClockClosedError)
+        expect((afterClosedErr as Error).name).toBe('ClockClosedError')
+        expect(sleepClosedErr).toBeInstanceOf(ClockClosedError)
+        outcomes.add(`${timerFired}|${sleepStatus}`)
+      }
+    }, { reduce: false })
+    expect(exploredClose.complete).toBe(true)
+    expect([...outcomes].sort()).toEqual([
+      'false|closed:ClockClosedError:The clock is closed; nothing new may be asked of it',
+      'true|closed:ClockClosedError:The clock is closed; nothing new may be asked of it',
+      'true|resolved',
+    ])
+
+    // 2. suspend() hides pending timers while external lanes continue; resume() restores them; duplicate suspend/resume are no-ops.
+    const suspendLog: string[] = []
+    await everyOrder((schedule) => {
+      const log: string[] = []
+      schedule.clockControl.resume() // no-op when not suspended
+      schedule.clock.after(10, () => { log.push(`t1@${schedule.clock.monotonic()}`) })
+      schedule.clockControl.suspend()
+      schedule.clockControl.suspend() // idempotent
+      // Scheduling while suspended queues the timer without making the clock lane ready yet.
+      const cancelWhileSuspended = schedule.clock.after(5, () => { log.push('cancelled') })
+      cancelWhileSuspended()
+      schedule.clock.after(20, () => { log.push(`t2@${schedule.clock.monotonic()}`) })
+      expect(schedule.clockControl.waiting()).toBe(2)
+      schedule.does('ext', [
+        'work',
+        () => { log.push(`ext@${schedule.clock.monotonic()}`) },
+      ], [
+        'resume-and-resuspend',
+        () => {
+          schedule.clockControl.resume()
+          schedule.clockControl.resume() // idempotent
+          schedule.clock.after(30, () => { log.push(`t3@${schedule.clock.monotonic()}`) })
+          // Suspending a second time after resume() must pause timers again (proves resume() cleared clockSuspended).
+          schedule.clockControl.suspend()
+        },
+      ], [
+        'second-work',
+        () => { log.push(`ext2@${schedule.clock.monotonic()}`) },
+      ], [
+        'final-resume',
+        () => { schedule.clockControl.resume() },
+      ])
+      return () => {
+        expect(schedule.clockControl.waiting()).toBe(0)
+        suspendLog.push(log.join(','))
+      }
+    })
+    expect(suspendLog).toEqual(['ext@0,ext2@0,t1@10,t2@20,t3@30'])
+
+    // 3. resume() from an outside() callback wakes a parked scheduler when timers are pending, and does nothing when idle.
+    let outsideTimerRan = false
+    await everyOrder((schedule) => {
+      schedule.clockControl.suspend()
+      schedule.clockControl.resume() // no pending timers -> no clock lane re-added
+      expect(schedule.clockControl.waiting()).toBe(0)
+      schedule.clockControl.suspend()
+      schedule.clock.after(10, () => { outsideTimerRan = true })
+      const done = schedule.outside()
+      setTimeout(() => {
+        schedule.clockControl.resume()
+        done()
+      }, 5)
+      return () => {
+        expect(outsideTimerRan).toBe(true)
+        expect(schedule.clockControl.waiting()).toBe(0)
+      }
+    })
+
+    // 4. Synthetic non-aborted `abort` event on AbortSignal is ignored by sleep().
+    await everyOrder((schedule) => {
+      const ac = new AbortController()
+      let resolved = false
+      void schedule.clock.sleep(10, { signal: ac.signal }).then(() => { resolved = true })
+      schedule.does('synth', ['dispatch', () => { ac.signal.dispatchEvent(new Event('abort')) }])
+      return () => { expect(resolved).toBe(true) }
+    })
+  })
+
+  it('returns an idempotent cancel function from schedule.later() that removes queued tasks before they run', async () => {
+    const outcomes = new Set<string>()
+    const res = await explore((schedule) => {
+      const lane = { label: 'work' }
+      const ran: string[] = []
+      const cancelA = schedule.later(lane, () => { ran.push('a') })
+      schedule.later(lane, () => { ran.push('b') })
+      schedule.does('ctrl', ['cancel-a', () => {
+        cancelA()
+        cancelA() // idempotent
+      }])
+      return () => { outcomes.add(ran.join(',')) }
+    }, { reduce: false })
+    expect(res).toEqual({ orderings: 3, complete: true })
+    expect([...outcomes].sort()).toEqual(['a,b', 'b'])
+  })
 })
 
 afterEach(() => { vi.unstubAllGlobals() })

@@ -779,10 +779,10 @@ describe('Optimal DPOR core helpers and edge cases', () => {
     // findWakeups: transitive hb (0 -> 1 -> 2 -> 3 with disjoint direct links (0,2) and (1,3)) suppresses non-immediate race (0, 3).
     const pair = (k1: string, k2: string) => { const s = w(k1); s.writes.add(k2); return s }
     const steps: TraceStep[] = [
-      { laneId: 'a', what: 'a', pushedBy: -1, preemptedClock: false, access: pair('x', 'end'), readyLaneIds: ['a', 'b', 'c', 'd'] },
-      { laneId: 'b', what: 'b', pushedBy: -1, preemptedClock: false, access: pair('x', 'y'), readyLaneIds: ['b', 'c', 'd'] },
-      { laneId: 'c', what: 'c', pushedBy: -1, preemptedClock: false, access: pair('y', 'z'), readyLaneIds: ['c', 'd'] },
-      { laneId: 'd', what: 'd', pushedBy: -1, preemptedClock: false, access: pair('z', 'end'), readyLaneIds: ['d'] },
+      { laneId: 'a', what: 'a', pushedBy: -1, disabledLanes: [], access: pair('x', 'end'), readyLaneIds: ['a', 'b', 'c', 'd'] },
+      { laneId: 'b', what: 'b', pushedBy: -1, disabledLanes: [], access: pair('x', 'y'), readyLaneIds: ['b', 'c', 'd'] },
+      { laneId: 'c', what: 'c', pushedBy: -1, disabledLanes: [], access: pair('y', 'z'), readyLaneIds: ['c', 'd'] },
+      { laneId: 'd', what: 'd', pushedBy: -1, disabledLanes: [], access: pair('z', 'end'), readyLaneIds: ['d'] },
     ]
     const wakeups = findWakeups(steps)
     expect(wakeups.map((wk) => ({ depth: wk.depth, lanes: wk.seq.map((s) => s.laneId) }))).toEqual([
@@ -793,17 +793,17 @@ describe('Optimal DPOR core helpers and edge cases', () => {
 
     // Same-lane conflicting steps never produce a wakeup.
     const sameLane: TraceStep[] = [
-      { laneId: 'a', what: 'a1', pushedBy: -1, preemptedClock: false, access: w('x'), readyLaneIds: ['a'] },
-      { laneId: 'a', what: 'a2', pushedBy: -1, preemptedClock: false, access: w('x'), readyLaneIds: ['a'] },
+      { laneId: 'a', what: 'a1', pushedBy: -1, disabledLanes: [], access: w('x'), readyLaneIds: ['a'] },
+      { laneId: 'a', what: 'a2', pushedBy: -1, disabledLanes: [], access: w('x'), readyLaneIds: ['a'] },
     ]
     expect(findWakeups(sameLane)).toEqual([])
 
     // Transitive hb does NOT add spurious edges when rowK[j] is 0 (0 hb 1, !(1 hb 2), 0 hb 3 -> step 2 stays in notdep(0)).
     const nonTransitive: TraceStep[] = [
-      { laneId: 'a', what: 'a', pushedBy: -1, preemptedClock: false, access: pair('x', 'z'), readyLaneIds: ['a', 'b', 'c', 'd'] },
-      { laneId: 'b', what: 'b', pushedBy: -1, preemptedClock: false, access: w('x'), readyLaneIds: ['b', 'c', 'd'] },
-      { laneId: 'c', what: 'c', pushedBy: -1, preemptedClock: false, access: w('y'), readyLaneIds: ['c', 'd'] },
-      { laneId: 'd', what: 'd', pushedBy: -1, preemptedClock: false, access: w('z'), readyLaneIds: ['d'] },
+      { laneId: 'a', what: 'a', pushedBy: -1, disabledLanes: [], access: pair('x', 'z'), readyLaneIds: ['a', 'b', 'c', 'd'] },
+      { laneId: 'b', what: 'b', pushedBy: -1, disabledLanes: [], access: w('x'), readyLaneIds: ['b', 'c', 'd'] },
+      { laneId: 'c', what: 'c', pushedBy: -1, disabledLanes: [], access: w('y'), readyLaneIds: ['c', 'd'] },
+      { laneId: 'd', what: 'd', pushedBy: -1, disabledLanes: [], access: w('z'), readyLaneIds: ['d'] },
     ]
     const ntWakeups = findWakeups(nonTransitive)
     expect(ntWakeups.find((wk) => wk.depth === 0 && wk.seq.at(-1)?.laneId === 'd')?.seq.map((s) => s.laneId)).toEqual(['c', 'd'])
@@ -814,7 +814,7 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       laneId: `L${idx}`,
       what: `s${idx}`,
       pushedBy: -1,
-      preemptedClock: false,
+      disabledLanes: [],
       access: idx === 0
         ? (() => { const s = pair('k0', 'k33'); s.writes.add('k34'); return s })()
         : idx === 31
@@ -839,8 +839,8 @@ describe('Optimal DPOR core helpers and edge cases', () => {
 
     // Disabling wakeup for timer cancellation/preemption uses GLOBAL_ACCESS on a single `['clock']` step.
     const cancelTrace: TraceStep[] = [
-      { laneId: 'c', what: 'cancel', pushedBy: -1, preemptedClock: true, access: w('t'), readyLaneIds: ['c', 'clock', 'o'] },
-      { laneId: 'o', what: 'ind', pushedBy: -1, preemptedClock: false, access: w('r'), readyLaneIds: ['o', 'clock'] },
+      { laneId: 'c', what: 'cancel', pushedBy: -1, disabledLanes: ['clock'], access: w('t'), readyLaneIds: ['c', 'clock', 'o'] },
+      { laneId: 'o', what: 'ind', pushedBy: -1, disabledLanes: [], access: w('r'), readyLaneIds: ['o', 'clock'] },
     ]
     const cancelWakeups = findWakeups(cancelTrace)
     expect(cancelWakeups).toHaveLength(1)
@@ -1939,5 +1939,174 @@ describe('Optimal DPOR core helpers and edge cases', () => {
       return () => {}
     })
     expect(explored).toEqual({ orderings: 1, complete: true })
+  })
+
+  it('invokes onRun across Optimal DPOR runs (passing, ordering-1 failure, and later branch failure)', async () => {
+    // 1. Passing DPOR run reports each equivalence class once with replayable choices.
+    const passRuns: Array<{ ordering: number; choices: readonly number[]; taken: readonly string[]; hasErr: boolean }> = []
+    const passScenario = (schedule: Parameters<typeof explore>[0] extends (s: infer S) => unknown ? S : never) => {
+      const x = schedule.resource('x')
+      const y = schedule.resource('y')
+      schedule.later({ label: 'a' }, () => { schedule.write(x) }, { tracked: true })
+      schedule.later({ label: 'b' }, () => { schedule.write(x) }, { tracked: true })
+      schedule.later({ label: 'c' }, () => { schedule.write(y) }, { tracked: true })
+      return () => {}
+    }
+    const res = await explore(passScenario, {
+      onRun: (r) => { passRuns.push({ ordering: r.ordering, choices: r.choices, taken: r.taken, hasErr: 'error' in r }) },
+    })
+    expect(res).toEqual({ orderings: 2, complete: true, reduced: true })
+    expect(passRuns.map((r) => r.ordering)).toEqual([1, 2])
+    expect(passRuns.every((r) => !r.hasErr)).toBe(true)
+
+    // 2. Ordering-1 failure under DPOR invokes onRun once with the error.
+    const firstFail: unknown[] = []
+    const f1 = await explore((schedule) => {
+      const x = schedule.resource('x')
+      schedule.later({ label: 'a' }, () => { schedule.write(x) }, { tracked: true })
+      return () => { throw new Error('dpor-first-fail') }
+    }, { onRun: (r) => { firstFail.push(r) } })
+    expect(f1.orderings).toBe(1)
+    expect(firstFail).toHaveLength(1)
+    expect(((firstFail[0] as { error: Error }).error).message).toBe('dpor-first-fail')
+
+    // 3. Later branch failure under DPOR invokes onRun on both ordering 1 and the failing branch.
+    const branchRuns: Array<{ ordering: number; error?: unknown }> = []
+    const f2 = await explore((schedule) => {
+      const x = schedule.resource('x')
+      let last = ''
+      schedule.later({ label: 'a' }, () => { schedule.write(x); last = 'a' }, { tracked: true })
+      schedule.later({ label: 'b' }, () => { schedule.write(x); last = 'b' }, { tracked: true })
+      return () => { if (last === 'a') throw new Error('dpor-branch-fail') }
+    }, { onRun: (r) => { branchRuns.push({ ordering: r.ordering, ...('error' in r ? { error: r.error } : {}) }) } })
+    expect(f2.orderings).toBe(2)
+    expect(branchRuns).toHaveLength(2)
+    expect('error' in branchRuns[0]!).toBe(false)
+    expect((branchRuns[1]!.error as Error).message).toBe('dpor-branch-fail')
+  })
+
+  it('keeps DPOR sound under clockControl.close(), suspend()/resume(), and cross-lane later() cancellation', async () => {
+    // 1. Tracked task calling clockControl.close() while a timer waits explores both timer-first and close-first.
+    const closeOutcomes = new Set<string>()
+    const closeRes = await explore((schedule) => {
+      let ran = false
+      schedule.clock.after(10, () => { ran = true })
+      schedule.later({ label: 'closer' }, () => { schedule.clockControl.close() }, { tracked: true })
+      return () => { closeOutcomes.add(String(ran)) }
+    })
+    expect(closeRes.complete).toBe(true)
+    expect([...closeOutcomes].sort()).toEqual(['false', 'true'])
+
+    // 2. Tracked task calling clockControl.suspend() while a timer waits explores both timer-before-suspend and suspend-before-timer.
+    const suspendOutcomes = new Set<string>()
+    const suspendRes = await explore((schedule) => {
+      const log: string[] = []
+      const resTok = schedule.resource('log')
+      schedule.clock.after(10, () => { log.push('timer') })
+      schedule.later({ label: 'host' }, () => {
+        schedule.write(resTok)
+        log.push('suspend')
+        schedule.clockControl.suspend()
+      }, { tracked: true })
+      schedule.later({ label: 'resumer' }, () => {
+        schedule.write(resTok)
+        log.push('resume')
+        schedule.clockControl.resume()
+      }, { tracked: true })
+      return () => { suspendOutcomes.add(log.join(',')) }
+    })
+    expect(suspendRes.complete).toBe(true)
+    expect(suspendOutcomes.has('timer,suspend,resume')).toBe(true)
+    expect(suspendOutcomes.has('suspend,resume,timer')).toBe(true)
+
+    // 3. Tracked task cancelling another lane's queued later() task explores both task-ran and task-cancelled orders
+    //    even when the canceller runs first in Ordering 1 (proving disabledLanes wakeup soundness).
+    const cancelOutcomes = new Set<string>()
+    const cancelRes = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      let targetRan = false
+      let cancelTarget!: () => void
+      schedule.later({ label: 'canceller' }, () => {
+        schedule.write(b)
+        cancelTarget()
+      }, { tracked: true })
+      cancelTarget = schedule.later({ label: 'target' }, () => {
+        schedule.write(a)
+        targetRan = true
+      }, { tracked: true })
+      return () => { cancelOutcomes.add(String(targetRan)) }
+    })
+    expect(cancelRes.complete).toBe(true)
+    expect([...cancelOutcomes].sort()).toEqual(['false', 'true'])
+
+    // 4. Same-step push + cancel on another lane does not break DPOR or leave stale wakeups.
+    const sameStepRes = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      const targetLane = { label: 'target' }
+      schedule.later({ label: 'maker' }, () => {
+        schedule.write(a)
+        const c = schedule.later(targetLane, () => {}, { tracked: true })
+        c()
+      }, { tracked: true })
+      schedule.later({ label: 'other' }, () => { schedule.write(b) }, { tracked: true })
+      return () => {}
+    })
+    expect(sameStepRes.complete).toBe(true)
+
+    // 5. Idempotent clockControl no-ops (suspend while suspended, suspend while closed, close while closed, resume after close) commute under DPOR.
+    const noopSuspendWhileSuspended = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      schedule.clockControl.suspend()
+      schedule.later({ label: 's1' }, () => { schedule.write(a); schedule.clockControl.suspend() }, { tracked: true })
+      schedule.later({ label: 's2' }, () => { schedule.write(b); schedule.clockControl.suspend() }, { tracked: true })
+      return () => {}
+    })
+    expect(noopSuspendWhileSuspended).toEqual({ orderings: 1, complete: true, reduced: true })
+
+    const noopSuspendWhileClosed = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      schedule.clockControl.close()
+      schedule.later({ label: 's1' }, () => { schedule.write(a); schedule.clockControl.suspend() }, { tracked: true })
+      schedule.later({ label: 's2' }, () => { schedule.write(b); schedule.clockControl.suspend() }, { tracked: true })
+      return () => {}
+    })
+    expect(noopSuspendWhileClosed).toEqual({ orderings: 1, complete: true, reduced: true })
+
+    const noopCloseWhileClosed = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      schedule.clockControl.close()
+      schedule.later({ label: 'c1' }, () => { schedule.write(a); schedule.clockControl.close() }, { tracked: true })
+      schedule.later({ label: 'c2' }, () => { schedule.write(b); schedule.clockControl.close() }, { tracked: true })
+      return () => {}
+    })
+    expect(noopCloseWhileClosed).toEqual({ orderings: 1, complete: true, reduced: true })
+
+    const postCloseResume = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      schedule.clockControl.suspend()
+      schedule.clockControl.close()
+      schedule.later({ label: 'r1' }, () => { schedule.write(a); schedule.clockControl.resume() }, { tracked: true })
+      schedule.later({ label: 'r2' }, () => { schedule.write(b) }, { tracked: true })
+      return () => {}
+    })
+    expect(postCloseResume).toEqual({ orderings: 1, complete: true, reduced: true })
+
+    // 6. Timer scheduled then cancelled while suspended does not spuriously emit a wakeup for a non-ready clock lane.
+    const cancelSuspended = await explore((schedule) => {
+      const a = schedule.resource('a')
+      const b = schedule.resource('b')
+      schedule.clockControl.suspend()
+      const c = schedule.clock.after(10, () => {})
+      schedule.later({ label: 'canceller' }, () => { schedule.write(a); c() }, { tracked: true })
+      schedule.later({ label: 'other' }, () => { schedule.write(b) }, { tracked: true })
+      return () => {}
+    })
+    expect(cancelSuspended.complete).toBe(true)
   })
 })

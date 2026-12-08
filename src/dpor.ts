@@ -17,7 +17,7 @@ export interface TraceStep {
   readonly laneId: string
   readonly what: string
   readonly pushedBy: number
-  readonly preemptedClock: boolean
+  readonly disabledLanes: readonly string[]
   readonly access: StepAccess
   readonly readyLaneIds: readonly string[]
 }
@@ -171,10 +171,10 @@ export const findWakeups = (steps: readonly TraceStep[]): Wakeup[] => {
       // Stryker disable next-line EqualityOperator: at w === words, rowJ[words] is undefined and Uint32Array ignores out-of-bounds writes.
       for (let w = 0; w < words; w++) rowI[w]! |= rowJ[w]!
     }
-    // Disabling / preemption: timer operations are globally conflicting, so `clock` can never persist in `sleep`
-    // across a step; emitting a single `['clock']` wakeup suffices when `i` cancels or preempts a pending timer.
-    if (stepI.preemptedClock) {
-      found.push({ depth: i, seq: [{ laneId: 'clock', access: GLOBAL_ACCESS }] })
+    // Disabling / preemption: timer and cross-lane cancellation operations are globally conflicting, so disabled lanes
+    // cannot persist in `sleep` across a step; emitting a single `[laneId]` wakeup suffices for each disabled lane.
+    for (const laneId of stepI.disabledLanes) {
+      found.push({ depth: i, seq: [{ laneId, access: GLOBAL_ACCESS }] })
     }
   }
 

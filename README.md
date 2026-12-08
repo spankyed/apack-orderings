@@ -46,14 +46,15 @@ A scenario is a function of a `Schedule` that builds what it checks and returns 
 
 | | |
 |---|---|
-| `later(lane, run, { tracked? })` | Runs something after whatever is ahead of it in its lane. This is what the code under test is handed in place of a microtask or a timer: a `Lane` is `{ label }`, and one lane is one thing that keeps its order, such as one direction of a connection. Pass `{ tracked: true }` only from adapters that instrument all shared state with `read`/`write` (give distinct dynamically-created lanes distinct labels for best reduction) |
+| `later(lane, run, { tracked? })` | Runs something after whatever is ahead of it in its lane, returning an idempotent `() => void` cancel function that removes the task if it has not yet run. This is what the code under test is handed in place of a microtask or a timer: a `Lane` is `{ label }`, and one lane is one thing that keeps its order, such as one direction of a connection. Pass `{ tracked: true }` only from adapters that instrument all shared state with `read`/`write` (give distinct dynamically-created lanes distinct labels for best reduction) |
 | `does(label, ...steps)` | A lane of the spec's own: things done one after another, such as what a user clicks. Pass a string for globally conflicting steps, or `{ label, tracked: true }` when every step goes through tracked state |
 | `work(label, value, { tracked? })` | Outside work in a lane of its own: a promise that resolves, with this value, when the schedule gets to it |
 | `breaks(label, error, { tracked? })` | The same, for work that fails |
 | `outside()` | Says something outside the schedule is under way, such as a message on a real socket. The run does not come to rest until what it returns is called; if never called, the run waits indefinitely. Under multi-ordering `explore()` / `everyOrder()`, avoid racing real wall-clock `outside()` callbacks against concurrent ready local lanes (use `work()`, `later()`, or `clock` for deterministic interleavings, or start `outside()` work at a deterministic idle point) |
 | `resource(label?)` | Allocates a run-scoped opaque `Resource` token for dynamic `read()`/`write()` conflict tracking under wakeup-tree DPOR |
 | `read(resource)` / `write(resource)` | Records that the current task (or its settled microtasks) read or wrote `resource`. Concurrent reads commute; read/write and write/write conflict |
-| `clock` | The scenario's clock: `now()`, `monotonic()`, `after(ms, run)` and `sleep(ms, { signal? })`. It moves only when the schedule runs one of its timers, in the order they are due, so no test waits on real time. Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness (guard a shared `AbortController` with a `Resource` if a tracked task may abort it before `sleep()` is called) |
+| `clock` | The scenario's consumer clock: `now()`, `monotonic()`, `after(ms, run)` and `sleep(ms, { signal? })`. It moves only when the schedule runs one of its timers, in the order they are due, so no test waits on real time. Timer scheduling, cancellation, and firing are currently globally conflicting under reduction for soundness (guard a shared `AbortController` with a `Resource` if a tracked task may abort it before `sleep()` is called) |
+| `clockControl` | Host-owned lifecycle controls for `schedule.clock`, separate from the consumer `Clock`: `waiting()`, `suspend()`, `resume()`, and `close()` (which clears pending timers, rejects pending `sleep()` calls with structural `ClockClosedError`, and refuses later waits) |
 
 What is in one lane keeps its order. Between lanes the schedule chooses, and that is all it may choose.
 
@@ -61,9 +62,9 @@ What is in one lane keeps its order. Between lanes the schedule chooses, and tha
 
 | | |
 |---|---|
-| `everyOrder(scenario, { limit?, reduce? })` | Runs every order (or reduced equivalence classes via wakeup-tree DPOR when tasks opt into `{ tracked: true }` and `reduce !== false`) and throws for the first that fails, naming each step of it and the choices to replay it with. Returns how many orders were run. Throws past `limit` (50 000 unless given; positive safe integer or `Infinity`) |
-| `explore(scenario, { limit?, reduce? })` | The same without throwing: `{ orderings, complete, reduced?, failure? }` |
-| `sample(scenario, { seed, runs })` | Orders drawn at random from a 32-bit unsigned integer `seed` for `runs` (positive safe integer), the same ones for the same seed, for a scenario with too many to run them all |
+| `everyOrder(scenario, { limit?, reduce?, onRun? })` | Runs every order (or reduced equivalence classes via wakeup-tree DPOR when tasks opt into `{ tracked: true }` and `reduce !== false`) and throws for the first that fails, naming each step of it and the choices to replay it with. Returns how many orders were run. Throws past `limit` (50 000 unless given; positive safe integer or `Infinity`). Optional `onRun(run)` observes each completed run's `{ ordering, choices, taken, error? }` |
+| `explore(scenario, { limit?, reduce?, onRun? })` | The same without throwing: `{ orderings, complete, reduced?, failure? }` |
+| `sample(scenario, { seed, runs, onRun? })` | Orders drawn at random from a 32-bit unsigned integer `seed` for `runs` (positive safe integer), the same ones for the same seed, for a scenario with too many to run them all |
 | `replay(scenario, choices)` | One order: the choices a failure came back with. Throws `RangeError` if any choice is negative, non-integer, or out of range, or if the recording is stale (ran out of choices or left unused trailing choices) |
 | `auditIndependence(scenario, { seed?, runs?, swaps? })` | Samples traces and swaps adjacent supposedly-independent `{ tracked: true }` steps, catching hidden shared state or disabling bugs loudly (checks pass/fail error identity, ready lanes, step labels, and recorded accesses; silent state divergence that does not affect those or `check()` assertions cannot be observed) |
 
